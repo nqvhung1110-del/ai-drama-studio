@@ -226,6 +226,7 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
             shot: withLooks(shot, updatedChars),
             shotIndex: i,
             totalShots: updatedShots.length,
+            style: project.style || 'drama',
             styleLabel,
             projectDir,
             mode,
@@ -341,6 +342,7 @@ export function startRerollShot(projectId, shotId) {
         shot: withLooks(shots[idx], project.characters),
         shotIndex: idx,
         totalShots: shots.length,
+        style: project.style || 'drama',
         styleLabel,
         projectDir,
         mode,
@@ -613,6 +615,7 @@ export function startAnimateExistingProject(projectId) {
           const res = await animateShotWithWorker({
             serverUrl,
             motionMode: settings.motionMode || 'auto',
+            style: project.style || 'drama',
             shot,
             imagePath: imgPath,
             voicePath,
@@ -622,7 +625,8 @@ export function startAnimateExistingProject(projectId) {
             inputName: rawName,
             outputName: clipName,
             projectDir,
-            durationSec: shot.durationSec || 4
+            durationSec: shot.durationSec || 4,
+            impactFlash: project.style === 'action' || shot.sfx === 'hit'
           });
           try { fs.unlinkSync(rawPath); } catch { /* ignore */ }
           shots[i] = { ...shot, clipPath: clipName, motionApplied: true, motionModeUsed: res?.modeUsed || 'both', needsRerender: false, status: 'done' };

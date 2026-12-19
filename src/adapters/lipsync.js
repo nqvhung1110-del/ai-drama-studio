@@ -53,7 +53,7 @@ const EMOTION_ACTING = {
   sad: 'eyes glistening with sorrow, lowered gaze, heavy breathing'
 };
 
-export function buildMotionPrompt(shot, effectiveMode) {
+export function buildMotionPrompt(shot, effectiveMode, style = 'drama') {
   const explicit = String(shot?.motionPrompt || '').trim();
   const beat = String(shot?.actionBeat || '').trim();
   const emo = EMOTION_ACTING[String(shot?.emotion || '').toLowerCase()] || EMOTION_ACTING.calm;
@@ -62,7 +62,7 @@ export function buildMotionPrompt(shot, effectiveMode) {
     zoom_out: 'smooth slow camera pull-back',
     pan_left: 'gentle cinematic pan left',
     pan_right: 'gentle cinematic pan right',
-    shake: 'subtle dynamic handheld camera motion'
+    shake: 'dynamic tracking handheld camera with kinetic energy'
   }[shot?.motionEffect] || 'smooth cinematic camera motion';
 
   const parts = [];
@@ -70,18 +70,24 @@ export function buildMotionPrompt(shot, effectiveMode) {
   if (beat && !explicit.toLowerCase().includes(beat.slice(0, 15).toLowerCase())) parts.push(beat);
   if (parts.length === 0) {
     parts.push(
-      effectiveMode === 'i2v'
-        ? 'character walks and reacts dynamically with natural head turns, hand gestures, and flowing clothes'
-        : 'character speaks expressively with clear natural mouth movement, slight head nod, and subtle hand gestures'
+      effectiveMode === 'i2v' || style === 'action'
+        ? 'dynamic full-body movement, fast decisive action, flowing hair and clothes, reactive background energy'
+        : 'character speaks expressively with clear natural lip movement, natural eye blinking, micro eyebrow motion, subtle breathing and hand gestures'
     );
   }
-  parts.push(emo, camMove, 'natural blinking, realistic facial expressions, smooth high-quality cinematic motion');
+  if (style === 'action') {
+    parts.push('high-speed fluid anime/CG action physics, impactful kinetic motion, billowing fabric');
+  } else {
+    parts.push('natural eye blinking, subtle micro-expressions, alive eyes, smooth breathing');
+  }
+  parts.push(emo, camMove, 'consistent character face, fluid 30fps cinematic animation');
   return parts.join(', ');
 }
 
 export async function animateShotWithWorker({
   serverUrl,
   motionMode = 'auto',
+  style = 'drama',
   shot,
   imagePath,
   voicePath = null,
@@ -104,7 +110,8 @@ export async function animateShotWithWorker({
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       mode: effectiveMode,
-      prompt: buildMotionPrompt(shot, effectiveMode),
+      style,
+      prompt: buildMotionPrompt(shot, effectiveMode, style),
       motionEffect: shot.motionEffect || 'zoom_in',
       durationSec: Math.max(1.5, Math.min(8, Number(shot.durationSec) || 4)),
       imageBase64: imgBuf.toString('base64'),

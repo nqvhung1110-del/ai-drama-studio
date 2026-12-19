@@ -320,7 +320,7 @@ async function getMediaDuration(filePath) {
   }
 }
 
-export async function normalizeVideoClip({ inputName, outputName, projectDir, durationSec }) {
+export async function normalizeVideoClip({ inputName, outputName, projectDir, durationSec, impactFlash = false }) {
   const dur = Math.max(1.5, Number(durationSec) || 4);
   const fullIn = path.join(projectDir, inputName);
   const withAudio = await hasAudioStream(fullIn);
@@ -340,8 +340,13 @@ export async function normalizeVideoClip({ inputName, outputName, projectDir, du
       filters.push(`tpad=stop_mode=clone:stop_duration=${(dur - stretchedDur + 0.1).toFixed(3)}`);
     }
   }
-  // Sharpen + chỉnh màu điện ảnh nhẹ giúp clip 480x832 từ Wan2.1 upscale lên 1080x1920 sắc nét hơn
-  filters.push('eq=contrast=1.05:saturation=1.07', 'unsharp=5:5:0.45:3:3:0.2', 'fps=30', 'format=yuv420p');
+  // Sharpen + chỉnh màu điện ảnh nhẹ giúp clip từ Wan2.1 upscale lên 1080x1920 sắc nét hơn
+  filters.push('eq=contrast=1.05:saturation=1.07', 'unsharp=5:5:0.45:3:3:0.2');
+  // Lóe sáng cực ngắn (impact flash 0.09s) ở đầu cảnh hành động/va chạm để cú cắt có lực
+  if (impactFlash) {
+    filters.push(`eq=brightness='if(lt(t,0.09),0.22*(1-t/0.09),0)':eval=frame`);
+  }
+  filters.push('fps=30', 'format=yuv420p');
   const vf = filters.join(',');
 
   if (withAudio) {

@@ -25,7 +25,7 @@ from PIL import Image
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import Response
 from pydantic import BaseModel
-from diffusers import AutoencoderKLWan, WanImageToVideoPipeline
+from diffusers import AutoencoderKLWan, WanImageToVideoPipeline, UniPCMultistepScheduler
 from diffusers.utils import export_to_video
 from transformers import CLIPVisionModel
 
@@ -53,11 +53,15 @@ def get_i2v_pipe():
         i2v_pipe = WanImageToVideoPipeline.from_pretrained(
             MODEL_ID, vae=vae, image_encoder=image_encoder, torch_dtype=dtype
         )
+        # UniPCMultistepScheduler với flow_shift=5.0 chuẩn cho Wan2.1-480P (chuyển động dứt khoát, không đơ)
+        i2v_pipe.scheduler = UniPCMultistepScheduler.from_config(
+            i2v_pipe.scheduler.config, flow_shift=5.0
+        )
         if VRAM_GB >= 45:
             i2v_pipe.to('cuda')
         else:
             i2v_pipe.enable_model_cpu_offload()
-        print('✅ Đã nạp Wan2.1-I2V-14B sẵn sàng!')
+        print('✅ Đã nạp Wan2.1-I2V-14B (UniPC flow_shift=5.0) sẵn sàng!')
     return i2v_pipe
 
 
@@ -72,10 +76,11 @@ def _probe_dur(path: str) -> float:
         return 0.0
 
 
-def run_i2v(img_path: str, prompt: str, duration_sec: float, out_mp4: str):
+def run_i2v(img_path: str, prompt: str, duration_sec: float, out_mp4: str, mode: str = 'both', style: str = 'drama'):
     pipe = get_i2v_pipe()
     img = Image.open(img_path).convert('RGB')
-    max_area = 480 * 832
+    # Trên A100-80GB nâng độ phân giải lên 544x960 nét hơn ~30%; L4 giữ 480x832
+    max_area = (544 * 960) if VRAM_GB >= 45 else (480 * 832)
     aspect = img.height / img.width
     mod = pipe.vae_scale_factor_spatial * pipe.transformer.config.patch_size[1]
     height = int(round(np.sqrt(max_area * aspect) // mod * mod))
@@ -84,7 +89,14 @@ def run_i2v(img_path: str, prompt: str, duration_sec: float, out_mp4: str):
     fps = 16
     raw_frames = max(49, min(81, int(round(duration_sec * fps))))
     num_frames = ((raw_frames - 1) // 4) * 4 + 1
-    neg = 'static image, frozen, still frame, blurry face, distorted face, deformed hands, extra limbs, low quality, flickering, watermark, text, subtitles'
+    is_action = (style == 'action') or (mode == 'i2v')
+    steps = 32 if VRAM_GB >= 45 else 28
+    guidance = 5.5 if is_action else 4.6
+    neg = (
+        'static image, frozen, still frame, stiff mannequin, dead eyes, blurry face, distorted face, '
+        'warped eyes, deformed hands, extra limbs, low quality, flickering, watermark, text, subtitles'
+    )
+    raw_16fps = out_mp4.rsplit('.', 1)[0] + '_16fps.mp4'
     with torch.inference_mode():
         frames = pipe(
             image=img,
@@ -93,10 +105,20 @@ def run_i2v(img_path: str, prompt: str, duration_sec: float, out_mp4: str):
             width=width,
             height=height,
             num_frames=num_frames,
-            num_inference_steps=28,
-            guidance_scale=5.0,
+            num_inference_steps=steps,
+            guidance_scale=guidance,
         ).frames[0]
-    export_to_video(frames, out_mp4, fps=fps)
+    export_to_video(frames, raw_16fps, fps=fps)
+    # Nội suy mượt từ 16fps lên 30fps (motion-blended framerate) để chuyển động hành động & chớp mắt không bị giật
+    try:
+        subprocess.run(
+            ['ffmpeg', '-y', '-i', raw_16fps, '-vf', 'framerate=fps=30:interp_start=0:interp_end=255:scene=100',
+             '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', out_mp4],
+            capture_output=True, check=True, timeout=60
+        )
+        os.remove(raw_16fps)
+    except Exception:
+        os.replace(raw_16fps, out_mp4)
     gc.collect()
     torch.cuda.empty_cache()
 
@@ -149,6 +171,7 @@ class TtsReq(BaseModel):
 
 class AnimateReq(BaseModel):
     mode: str = 'both'
+    style: str = 'drama'
     prompt: str = ''
     motionEffect: str = 'zoom_in'
     durationSec: float = 5.0
@@ -203,13 +226,13 @@ def animate(req: AnimateReq):
             print(f'🎬 Bắt đầu render cảnh ({mode}) | prompt: {req.prompt[:90]}...')
             try:
                 if mode == 'i2v' or (mode == 'lipsync' and not audio_path):
-                    run_i2v(img_path, req.prompt, req.durationSec, i2v_mp4)
+                    run_i2v(img_path, req.prompt, req.durationSec, i2v_mp4, mode=mode, style=req.style)
                     final_mp4 = i2v_mp4
                 elif mode == 'lipsync':
                     run_lipsync(img_path, audio_path, lip_mp4)
                     final_mp4 = lip_mp4
                 else:
-                    run_i2v(img_path, req.prompt, req.durationSec, i2v_mp4)
+                    run_i2v(img_path, req.prompt, req.durationSec, i2v_mp4, mode=mode, style=req.style)
                     if audio_path:
                         try:
                             run_lipsync(i2v_mp4, audio_path, lip_mp4)

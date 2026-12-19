@@ -191,6 +191,7 @@ export async function generateShotMedia({
   shot,
   shotIndex,
   totalShots,
+  style = 'drama',
   styleLabel,
   projectDir,
   mode,
@@ -245,6 +246,7 @@ export async function generateShotMedia({
           await animateShotWithWorker({
             serverUrl: settings.motionServerUrl,
             motionMode: settings.motionMode || 'auto',
+            style,
             shot,
             imagePath: imgPath,
             voicePath: voiceFullPath,
@@ -254,7 +256,8 @@ export async function generateShotMedia({
             inputName: rawVideoName,
             outputName: clipName,
             projectDir,
-            durationSec: shot.durationSec
+            durationSec: shot.durationSec,
+            impactFlash: style === 'action' || shot.sfx === 'hit'
           });
           animated = true;
         } catch (err) {
