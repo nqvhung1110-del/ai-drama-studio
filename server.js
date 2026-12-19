@@ -1,0 +1,622 @@
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import {
+  ROOT_DIR,
+  STORAGE_DIR,
+  CACHE_DIR,
+  listProjects,
+  getProject,
+  saveProject,
+  deleteProject,
+  getPublicSettings,
+  saveSettings,
+  getSettings
+} from './src/store.js';
+import { checkFfmpegAvailable, normalizeVideoClip } from './src/media/ffmpeg.js';
+import { checkComfyuiHealth } from './src/adapters/media.js';
+import { checkMotionServerHealth, pickShotMotionMode, buildMotionPrompt } from './src/adapters/lipsync.js';
+import { bridgeStatus, pollJob, pingBridge, completeJob, failJob } from './src/adapters/bridge.js';
+import { startAutoPilot, startResumeProject, startRerollShot, startReassemble, startAnimateExistingProject, isProjectRunning } from './src/pipeline.js';
+
+const execFileAsync = promisify(execFile);
+
+async function createZipFromDir(srcDir, zipPath) {
+  if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath);
+  const ps = 'Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory($env:ZIP_SRC, $env:ZIP_DST)';
+  await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps], {
+    env: { ...process.env, ZIP_SRC: srcDir, ZIP_DST: zipPath },
+    timeout: 30000
+  });
+}
+
+async function extractZipToDir(zipPath, dstDir) {
+  fs.mkdirSync(dstDir, { recursive: true });
+  const ps = 'Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:ZIP_SRC, $env:ZIP_DST)';
+  await execFileAsync('powershell.exe', ['-NoProfile', '-Command', ps], {
+    env: { ...process.env, ZIP_SRC: zipPath, ZIP_DST: dstDir },
+    timeout: 30000
+  });
+}
+
+process.env.TEMP = CACHE_DIR;
+process.env.TMP = CACHE_DIR;
+
+const PUBLIC_DIR = path.join(ROOT_DIR, 'public');
+const PORT = Number(process.env.PORT) || 3456;
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.mp4': 'video/mp4',
+  '.srt': 'text/plain; charset=utf-8',
+  '.ass': 'text/plain; charset=utf-8'
+};
+
+function sendJson(res, status, data) {
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store'
+  });
+  res.end(body);
+}
+
+function readBody(req, maxBytes = 2 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let aborted = false;
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        aborted = true;
+        const err = new Error('Dữ liệu gửi lên quá lớn.');
+        err.statusCode = 413;
+        reject(err);
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (aborted) return;
+      const text = Buffer.concat(chunks).toString('utf8');
+      if (!text) return resolve({});
+      try {
+        resolve(JSON.parse(text));
+      } catch {
+        const err = new Error('JSON không hợp lệ.');
+        err.statusCode = 400;
+        reject(err);
+      }
+    });
+    req.on('error', (err) => {
+      if (!aborted) reject(err);
+    });
+  });
+}
+
+function readRawBuffer(req, maxBytes = 60 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    let aborted = false;
+    req.on('data', (chunk) => {
+      if (aborted) return;
+      size += chunk.length;
+      if (size > maxBytes) {
+        aborted = true;
+        const err = new Error('File video tải lên quá lớn (tối đa 60 MB).');
+        err.statusCode = 413;
+        reject(err);
+        req.resume();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      if (!aborted) resolve(Buffer.concat(chunks));
+    });
+    req.on('error', (err) => {
+      if (!aborted) reject(err);
+    });
+  });
+}
+
+function safeJoin(baseDir, relPath) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(relPath).replace(/^[/\\]+/, '');
+  } catch {
+    return null;
+  }
+  const resolved = path.resolve(baseDir, decoded);
+  const baseResolved = path.resolve(baseDir);
+  if (!resolved.startsWith(baseResolved + path.sep) && resolved !== baseResolved) {
+    return null;
+  }
+  return resolved;
+}
+
+function pipeFile(res, filePath, opts) {
+  const stream = fs.createReadStream(filePath, opts);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      sendJson(res, 500, { error: 'Lỗi đọc file.' });
+    } else {
+      res.destroy();
+    }
+  });
+  stream.pipe(res);
+}
+
+function serveFileWithRange(req, res, filePath, downloadName = null) {
+  if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+    sendJson(res, 404, { error: 'Không tìm thấy file.' });
+    return;
+  }
+  const stat = fs.statSync(filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const baseHeaders = { 'Content-Type': contentType, 'Accept-Ranges': 'bytes' };
+  if (downloadName) {
+    baseHeaders['Content-Disposition'] = `attachment; filename="${downloadName}"`;
+  }
+
+  const range = req.headers.range;
+  if (range && ext === '.mp4') {
+    const match = range.match(/bytes=(\d*)-(\d*)/);
+    if (match) {
+      const start = match[1] ? Number(match[1]) : 0;
+      const end = match[2] ? Math.min(Number(match[2]), stat.size - 1) : stat.size - 1;
+      if (start <= end && start < stat.size) {
+        res.writeHead(206, {
+          ...baseHeaders,
+          'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+          'Content-Length': end - start + 1
+        });
+        pipeFile(res, filePath, { start, end });
+        return;
+      }
+      res.writeHead(416, { 'Content-Range': `bytes */${stat.size}` });
+      res.end();
+      return;
+    }
+  }
+
+  res.writeHead(200, { ...baseHeaders, 'Content-Length': stat.size });
+  pipeFile(res, filePath);
+}
+
+function enrichProject(p) {
+  if (!p) return null;
+  const ver = encodeURIComponent(p.updatedAt || '');
+  return {
+    ...p,
+    isRunning: isProjectRunning(p.id),
+    outputVideoUrl: p.outputVideo ? `/media/${p.id}/${p.outputVideo}?v=${ver}` : null,
+    outputSrtUrl: p.outputSrt ? `/media/${p.id}/${p.outputSrt}?v=${ver}` : null,
+    characters: (p.characters || []).map((c) => ({
+      ...c,
+      avatarUrl: c.avatarPath ? `/media/${p.id}/${c.avatarPath}?v=${ver}` : null
+    })),
+    shots: (p.shots || []).map((s) => ({
+      ...s,
+      imageUrl: s.imagePath ? `/media/${p.id}/${s.imagePath}?v=${ver}` : null,
+      clipUrl: s.clipPath ? `/media/${p.id}/${s.clipPath}?v=${ver}` : null
+    }))
+  };
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const urlObj = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const pathname = urlObj.pathname;
+    const method = req.method || 'GET';
+
+    // Bridge với userscript Tampermonkey (AI Studio)
+    if (pathname === '/bridge/poll' && method === 'GET') return sendJson(res, 200, pollJob());
+    if (pathname === '/bridge/ping' && method === 'GET') {
+      const paused = urlObj.searchParams.get('paused') === '1';
+      return sendJson(res, 200, pingBridge({ paused }));
+    }
+    if (pathname === '/bridge/done' && method === 'POST') {
+      return sendJson(res, 200, { ok: completeJob(await readBody(req, 30 * 1024 * 1024)) });
+    }
+    if (pathname === '/bridge/error' && method === 'POST') {
+      return sendJson(res, 200, { ok: failJob(await readBody(req)) });
+    }
+    if (pathname === '/api/bridge/status' && method === 'GET') return sendJson(res, 200, bridgeStatus());
+
+    // Health
+    if (pathname === '/api/health' && method === 'GET') {
+      const ffmpeg = await checkFfmpegAvailable();
+      const settings = getSettings();
+      return sendJson(res, 200, {
+        ok: true,
+        rootDir: ROOT_DIR,
+        ffmpeg,
+        mode: settings.mode
+      });
+    }
+
+    // Settings
+    if (pathname === '/api/settings' && method === 'GET') {
+      return sendJson(res, 200, getPublicSettings());
+    }
+    if (pathname === '/api/settings' && method === 'PUT') {
+      const body = await readBody(req);
+      return sendJson(res, 200, saveSettings(body));
+    }
+    if (pathname === '/api/comfyui/ping' && method === 'GET') {
+      const settings = getSettings();
+      const target = urlObj.searchParams.get('url') || settings.comfyuiUrl;
+      return sendJson(res, 200, await checkComfyuiHealth(target));
+    }
+    if (pathname === '/api/motion/ping' && method === 'GET') {
+      const settings = getSettings();
+      const target = urlObj.searchParams.get('url') || settings.motionServerUrl;
+      return sendJson(res, 200, await checkMotionServerHealth(target));
+    }
+
+    // Projects CRUD
+    if (pathname === '/api/projects' && method === 'GET') {
+      return sendJson(res, 200, { projects: listProjects().map(enrichProject) });
+    }
+    if (pathname === '/api/projects' && method === 'POST') {
+      const body = await readBody(req);
+      const idea = String(body.idea || '').trim();
+      if (!idea) return sendJson(res, 400, { error: 'Vui lòng nhập ý tưởng phim.' });
+      const settings = getSettings();
+      const duration = [15, 20, 30].includes(Number(body.duration))
+        ? Number(body.duration)
+        : settings.defaultDuration;
+      const style = ['drama', 'action', 'horror', 'romance'].includes(body.style)
+        ? body.style
+        : settings.defaultStyle;
+      const dialogueLang = ['vi', 'en'].includes(body.dialogueLang)
+        ? body.dialogueLang
+        : settings.defaultDialogueLang;
+      const mode = ['mock', 'api', 'comfyui'].includes(body.mode)
+        ? body.mode
+        : settings.mode;
+
+      const project = saveProject({
+        id: crypto.randomUUID(),
+        title: idea.length > 42 ? `${idea.slice(0, 42).trim()}...` : idea,
+        idea,
+        style,
+        duration,
+        dialogueLang,
+        mode,
+        status: 'queued',
+        error: null,
+        characters: [],
+        shots: [],
+        outputVideo: null,
+        outputSrt: null,
+        actualDuration: 0,
+        progress: { step: 1, label: 'Đang khởi tạo...', detail: 'Chuẩn bị chạy Auto-Pilot', percent: 5 }
+      });
+
+      startAutoPilot(project.id);
+      return sendJson(res, 201, enrichProject(project));
+    }
+
+    // Single project routes
+    const projMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+    if (projMatch) {
+      const id = projMatch[1];
+      if (method === 'GET') {
+        const p = getProject(id);
+        if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+        return sendJson(res, 200, enrichProject(p));
+      }
+      if (method === 'DELETE') {
+        const ok = deleteProject(id);
+        if (!ok) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+        return sendJson(res, 200, { ok: true });
+      }
+    }
+
+    // Update shot subtitle/motion/duration
+    const shotPatchMatch = pathname.match(/^\/api\/projects\/([^/]+)\/shots\/([^/]+)$/);
+    if (shotPatchMatch && method === 'PATCH') {
+      const [, id, shotId] = shotPatchMatch;
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      const body = await readBody(req);
+      const shots = p.shots.map((s) => {
+        if (s.id !== shotId) return s;
+        const nextMotion = ['zoom_in', 'zoom_out', 'pan_left', 'pan_right', 'shake'].includes(body.motionEffect)
+          ? body.motionEffect
+          : s.motionEffect;
+        const nextDuration = Number.isFinite(Number(body.durationSec)) && Number(body.durationSec) >= 1.5 && Number(body.durationSec) <= 10
+          ? Number(Number(body.durationSec).toFixed(1))
+          : s.durationSec;
+        const nextSub = typeof body.subtitleText === 'string' ? body.subtitleText.trim() : s.subtitleText;
+        const subChanged = nextSub !== s.subtitleText;
+        const nextDlg = typeof body.dialogueText === 'string'
+          ? body.dialogueText.trim()
+          : (subChanged && p.dialogueLang !== 'en' ? nextSub : s.dialogueText);
+        const dlgChanged = nextDlg !== s.dialogueText;
+        const visualChanged = nextMotion !== s.motionEffect || nextDuration !== s.durationSec;
+        return {
+          ...s,
+          subtitleText: nextSub,
+          dialogueText: nextDlg,
+          cameraType: typeof body.cameraType === 'string' ? body.cameraType.trim() : s.cameraType,
+          motionEffect: nextMotion,
+          sfx: ['boom', 'whoosh', 'hit'].includes(body.sfx) ? body.sfx : s.sfx,
+          durationSec: nextDuration,
+          needsRerender: Boolean(s.needsRerender || visualChanged),
+          needsVoiceRerender: Boolean(s.needsVoiceRerender || dlgChanged)
+        };
+      });
+      return sendJson(res, 200, enrichProject(saveProject({ ...p, shots })));
+    }
+
+    // Upload custom MP4 clip for a single shot (e.g. from Colab / Kling / Hailuo)
+    const clipUploadMatch = pathname.match(/^\/api\/projects\/([^/]+)\/shots\/([^/]+)\/clip$/);
+    if (clipUploadMatch && method === 'POST') {
+      const [, id, shotId] = clipUploadMatch;
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      if (isProjectRunning(id)) return sendJson(res, 409, { error: 'Phim này đang được xử lý, vui lòng chờ.' });
+      const idx = (p.shots || []).findIndex((s) => s.id === shotId);
+      if (idx === -1) return sendJson(res, 404, { error: 'Không tìm thấy cảnh quay.' });
+
+      const rawBuf = await readRawBuffer(req, 60 * 1024 * 1024);
+      if (!rawBuf || rawBuf.length < 1024) {
+        return sendJson(res, 400, { error: 'File video không hợp lệ hoặc bị rỗng.' });
+      }
+      const projectDir = path.join(STORAGE_DIR, id);
+      fs.mkdirSync(projectDir, { recursive: true });
+      const tag = `custom_${Date.now() % 100000}`;
+      const rawName = `shot_${idx}_${tag}_raw.mp4`;
+      const clipName = `clip_${idx}_${tag}.mp4`;
+      fs.writeFileSync(path.join(projectDir, rawName), rawBuf);
+      try {
+        await normalizeVideoClip({
+          inputName: rawName,
+          outputName: clipName,
+          projectDir,
+          durationSec: p.shots[idx].durationSec || 4
+        });
+      } finally {
+        try { fs.unlinkSync(path.join(projectDir, rawName)); } catch { /* ignore */ }
+      }
+      const shots = p.shots.map((s, i) => (
+        i === idx ? { ...s, clipPath: clipName, customClip: true, needsRerender: false, status: 'done' } : s
+      ));
+      return sendJson(res, 200, enrichProject(saveProject({ ...p, shots })));
+    }
+
+    // Reroll single shot
+    const rerollMatch = pathname.match(/^\/api\/projects\/([^/]+)\/shots\/([^/]+)\/reroll$/);
+    if (rerollMatch && method === 'POST') {
+      const [, id, shotId] = rerollMatch;
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      startRerollShot(id, shotId);
+      return sendJson(res, 202, enrichProject(getProject(id)));
+    }
+
+    // Resume project from where it stopped (keeps already generated script, portraits, voice, and images)
+    const resumeMatch = pathname.match(/^\/api\/projects\/([^/]+)\/resume$/);
+    if (resumeMatch && method === 'POST') {
+      const id = resumeMatch[1];
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      startResumeProject(id);
+      return sendJson(res, 202, enrichProject(getProject(id)));
+    }
+
+    // Animate existing project shots via Motion & Lip-Sync Worker (0 image tokens wasted)
+    const animateMatch = pathname.match(/^\/api\/projects\/([^/]+)\/animate$/);
+    if (animateMatch && method === 'POST') {
+      const id = animateMatch[1];
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      startAnimateExistingProject(id);
+      return sendJson(res, 202, enrichProject(getProject(id)));
+    }
+
+    // Export project shot pack (.zip) for offline/batch Colab Wan2.1 + Wav2Lip rendering
+    const exportZipMatch = pathname.match(/^\/api\/projects\/([^/]+)\/export-zip$/);
+    if (exportZipMatch && method === 'GET') {
+      const id = exportZipMatch[1];
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      const projectDir = path.join(STORAGE_DIR, id);
+      const settings = getSettings();
+      const tmpPackDir = path.join(CACHE_DIR, `pack_${id.slice(0, 8)}_${Date.now()}`);
+      const zipPath = path.join(CACHE_DIR, `ai-drama-${id.slice(0, 8)}-pack.zip`);
+      fs.mkdirSync(path.join(tmpPackDir, 'shots'), { recursive: true });
+      fs.mkdirSync(path.join(tmpPackDir, 'voices'), { recursive: true });
+
+      const manifestShots = [];
+      for (let i = 0; i < (p.shots || []).length; i++) {
+        const s = p.shots[i];
+        let imageFile = null;
+        if (s.imagePath && fs.existsSync(path.join(projectDir, s.imagePath))) {
+          imageFile = `shots/shot_${i}${path.extname(s.imagePath) || '.png'}`;
+          fs.copyFileSync(path.join(projectDir, s.imagePath), path.join(tmpPackDir, imageFile));
+        }
+        let voiceFile = null;
+        if (s.voicePath && fs.existsSync(path.join(projectDir, s.voicePath))) {
+          voiceFile = `voices/voice_${i}${path.extname(s.voicePath) || '.mp3'}`;
+          fs.copyFileSync(path.join(projectDir, s.voicePath), path.join(tmpPackDir, voiceFile));
+        }
+        const mode = pickShotMotionMode(s, settings.motionMode || 'auto');
+        manifestShots.push({
+          orderIndex: i,
+          id: s.id,
+          mode,
+          prompt: buildMotionPrompt(s, mode),
+          motionEffect: s.motionEffect || 'zoom_in',
+          durationSec: s.durationSec || 4,
+          emotion: s.emotion || 'calm',
+          imageFile,
+          voiceFile
+        });
+      }
+      fs.writeFileSync(
+        path.join(tmpPackDir, 'manifest.json'),
+        JSON.stringify({ projectId: id, title: p.title, style: p.style, shots: manifestShots }, null, 2),
+        'utf8'
+      );
+      try {
+        await createZipFromDir(tmpPackDir, zipPath);
+        const buf = fs.readFileSync(zipPath);
+        res.writeHead(200, {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': `attachment; filename="ai-drama-${id.slice(0, 8)}-pack.zip"`,
+          'Content-Length': buf.length
+        });
+        res.end(buf);
+        return;
+      } finally {
+        try { fs.rmSync(tmpPackDir, { recursive: true, force: true }); } catch { /* ignore */ }
+        try { if (fs.existsSync(zipPath)) fs.unlinkSync(zipPath); } catch { /* ignore */ }
+      }
+    }
+
+    // Import animated clips pack (.zip) from Colab batch -> normalize & update shots
+    const importZipMatch = pathname.match(/^\/api\/projects\/([^/]+)\/import-clips-zip$/);
+    if (importZipMatch && method === 'POST') {
+      const id = importZipMatch[1];
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      if (isProjectRunning(id)) return sendJson(res, 409, { error: 'Phim này đang được xử lý, vui lòng chờ.' });
+
+      const rawBuf = await readRawBuffer(req, 150 * 1024 * 1024);
+      if (!rawBuf || rawBuf.length < 100) {
+        return sendJson(res, 400, { error: 'File ZIP không hợp lệ.' });
+      }
+      const tmpZip = path.join(CACHE_DIR, `import_${id.slice(0, 8)}_${Date.now()}.zip`);
+      const tmpOut = path.join(CACHE_DIR, `import_dir_${id.slice(0, 8)}_${Date.now()}`);
+      const projectDir = path.join(STORAGE_DIR, id);
+      fs.mkdirSync(projectDir, { recursive: true });
+      fs.writeFileSync(tmpZip, rawBuf);
+      try {
+        await extractZipToDir(tmpZip, tmpOut);
+        const allMp4 = [];
+        const walk = (d) => {
+          for (const ent of fs.readdirSync(d, { withFileTypes: true })) {
+            const full = path.join(d, ent.name);
+            if (ent.isDirectory()) walk(full);
+            else if (ent.name.toLowerCase().endsWith('.mp4')) allMp4.push(full);
+          }
+        };
+        walk(tmpOut);
+        if (allMp4.length === 0) {
+          return sendJson(res, 400, { error: 'Không tìm thấy file .mp4 nào trong file ZIP.' });
+        }
+
+        const shots = [...(p.shots || [])];
+        let importedCount = 0;
+        const tag = `zip_${Date.now() % 100000}`;
+        for (const mp4Full of allMp4) {
+          const base = path.basename(mp4Full).toLowerCase();
+          const m = base.match(/(?:clip|shot)[_-]?(\d+)/);
+          if (!m) continue;
+          const idx = Number(m[1]);
+          if (!Number.isInteger(idx) || idx < 0 || idx >= shots.length) continue;
+          const rawName = `shot_${idx}_${tag}_raw.mp4`;
+          const clipName = `clip_${idx}_${tag}.mp4`;
+          fs.copyFileSync(mp4Full, path.join(projectDir, rawName));
+          try {
+            await normalizeVideoClip({
+              inputName: rawName,
+              outputName: clipName,
+              projectDir,
+              durationSec: shots[idx].durationSec || 4
+            });
+            shots[idx] = { ...shots[idx], clipPath: clipName, customClip: true, motionApplied: true, needsRerender: false, status: 'done' };
+            importedCount++;
+          } finally {
+            try { fs.unlinkSync(path.join(projectDir, rawName)); } catch { /* ignore */ }
+          }
+        }
+        if (importedCount === 0) {
+          return sendJson(res, 400, { error: 'Không khớp được tên clip (cần dạng clip_0.mp4, clip_1.mp4...).' });
+        }
+        const saved = saveProject({ ...p, shots });
+        return sendJson(res, 200, { ...enrichProject(saved), importedCount });
+      } finally {
+        try { fs.rmSync(tmpOut, { recursive: true, force: true }); } catch { /* ignore */ }
+        try { if (fs.existsSync(tmpZip)) fs.unlinkSync(tmpZip); } catch { /* ignore */ }
+      }
+    }
+
+    // Reassemble final video
+    const reassembleMatch = pathname.match(/^\/api\/projects\/([^/]+)\/reassemble$/);
+    if (reassembleMatch && method === 'POST') {
+      const id = reassembleMatch[1];
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      startReassemble(id);
+      return sendJson(res, 202, enrichProject(getProject(id)));
+    }
+
+    // Downloads
+    const dlMatch = pathname.match(/^\/api\/projects\/([^/]+)\/download\/(mp4|srt)$/);
+    if (dlMatch && method === 'GET') {
+      const [, id, kind] = dlMatch;
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      const fileName = kind === 'mp4' ? p.outputVideo : p.outputSrt;
+      if (!fileName) return sendJson(res, 404, { error: 'Chưa có file xuất.' });
+      const fullPath = safeJoin(STORAGE_DIR, `${id}/${fileName}`);
+      if (!fullPath) return sendJson(res, 403, { error: 'Đường dẫn không hợp lệ.' });
+      const slug = `ai-drama-${id.slice(0, 8)}.${kind}`;
+      return serveFileWithRange(req, res, fullPath, slug);
+    }
+
+    // Serve generated media from D:\ai-drama-studio\storage
+    if (pathname.startsWith('/media/') && method === 'GET') {
+      const rel = pathname.slice('/media/'.length);
+      const fullPath = safeJoin(STORAGE_DIR, rel);
+      if (!fullPath) return sendJson(res, 403, { error: 'Đường dẫn không hợp lệ.' });
+      return serveFileWithRange(req, res, fullPath);
+    }
+
+    // Serve static frontend files
+    if (method === 'GET') {
+      const rel = pathname === '/' ? 'index.html' : pathname.slice(1);
+      const fullPath = safeJoin(PUBLIC_DIR, rel);
+      if (fullPath && fs.existsSync(fullPath) && !fs.statSync(fullPath).isDirectory()) {
+        return serveFileWithRange(req, res, fullPath);
+      }
+      if (path.extname(rel)) {
+        return sendJson(res, 404, { error: 'Không tìm thấy tài nguyên.' });
+      }
+      // Fallback to SPA index
+      return serveFileWithRange(req, res, path.join(PUBLIC_DIR, 'index.html'));
+    }
+
+    sendJson(res, 404, { error: 'Không tìm thấy endpoint.' });
+  } catch (err) {
+    console.error('[Server Error]', err);
+    const status = err.statusCode || 500;
+    sendJson(res, status, { error: err.message || 'Lỗi server nội bộ.' });
+  }
+});
+
+server.listen(PORT, '127.0.0.1', () => {
+  console.log(`\n🎬 AI Drama Studio đang chạy tại: http://localhost:${PORT}`);
+  console.log(`📁 Toàn bộ dữ liệu lưu tại: ${ROOT_DIR}\n`);
+});

@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Drama Studio — Tạo phim ngắn tự động (9:16)</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-icon">🎬</div>
+        <div>
+          <div class="brand-title">AI Drama Studio</div>
+          <div class="brand-sub">Studio phim ngắn 9:16 cục bộ · Hydrogen · Helium · Neon</div>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <span id="healthBadge" class="badge badge-muted">Đang kiểm tra FFmpeg...</span>
+        <button id="openSettingsBtn" class="btn btn-secondary" type="button">⚙️ Cài đặt API</button>
+      </div>
+    </header>
+
+    <div class="main-grid">
+      <!-- Left Sidebar: History -->
+      <aside class="sidebar">
+        <div class="sidebar-header">
+          <span>Phim đã tạo</span>
+          <div class="sidebar-actions">
+            <button id="clearErrorsBtn" class="btn-clear-err hidden" title="Xóa tất cả phim bị lỗi" type="button">Dọn lỗi</button>
+            <button id="newProjectBtn" class="btn-icon" title="Tạo phim mới" type="button">＋</button>
+          </div>
+        </div>
+        <div id="projectList" class="project-list">
+          <div class="empty-hint">Chưa có phim nào. Nhập ý tưởng ở bên cạnh để tạo ngay!</div>
+        </div>
+      </aside>
+
+      <!-- Center: Composer + Progress + Characters & Shots -->
+      <main class="workspace">
+        <!-- Idea Composer Card -->
+        <section class="card composer-card">
+          <div class="card-head">
+            <h1>Tự tạo phim ngắn 9:16</h1>
+            <span id="activeModePill" class="pill pill-demo">Demo miễn phí ($0)</span>
+          </div>
+
+          <textarea
+            id="ideaInput"
+            rows="3"
+            placeholder="Nhập ý tưởng phim ngắn bằng tiếng Việt... Ví dụ: Chàng trai bị bắt nạt ở công ty hóa ra là em trai út của chủ tịch tập đoàn..."
+          ></textarea>
+
+          <div class="options-row">
+            <div class="opt-group">
+              <label>Thời lượng</label>
+              <div class="chip-row" data-group="duration">
+                <button type="button" class="chip" data-value="15">15s</button>
+                <button type="button" class="chip active" data-value="20">20s</button>
+                <button type="button" class="chip" data-value="30">30s</button>
+              </div>
+            </div>
+
+            <div class="opt-group">
+              <label>Thể loại</label>
+              <div class="chip-row" data-group="style">
+                <button type="button" class="chip active" data-value="drama">Drama Tổng Tài</button>
+                <button type="button" class="chip" data-value="action">Hành Động</button>
+                <button type="button" class="chip" data-value="horror">Kinh Dị</button>
+                <button type="button" class="chip" data-value="romance">Lãng Mạn</button>
+              </div>
+            </div>
+
+            <div class="opt-group">
+              <label>Thoại gốc</label>
+              <div class="chip-row" data-group="dialogueLang">
+                <button type="button" class="chip active" data-value="vi">Tiếng Việt</button>
+                <button type="button" class="chip" data-value="en">Tiếng Anh</button>
+              </div>
+            </div>
+
+            <div class="opt-group">
+              <label>Chế độ</label>
+              <div class="chip-row" data-group="mode">
+                <button type="button" class="chip active" data-value="mock">Demo miễn phí</button>
+                <button type="button" class="chip" data-value="api">API Online</button>
+                <button type="button" class="chip" data-value="comfyui">ComfyUI</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="composer-footer">
+            <div class="quick-prompts">
+              <span>Gợi ý nhanh:</span>
+              <button type="button" class="link-chip" data-idea="Chàng trai bị bắt nạt ở công ty hóa ra là em trai út của chủ tịch tập đoàn">Tổng tài trả đũa</button>
+              <button type="button" class="link-chip" data-idea="Vệ sĩ bí ẩn được thuê giá 1 triệu một tháng để bảo vệ tiểu thư trên núi tuyết">Vệ sĩ núi tuyết</button>
+              <button type="button" class="link-chip" data-idea="Hai kẻ thù cũ vô tình đối mặt giữa hành lang tối khi đèn vừa tắt">Hành động đêm tối</button>
+            </div>
+            <button id="createBtn" class="btn btn-primary" type="button">⚡ Tạo phim ngay</button>
+          </div>
+        </section>
+
+        <!-- Error Banner -->
+        <div id="errorBanner" class="error-banner hidden"></div>
+
+        <!-- Live 3-Step Pipeline Card -->
+        <section id="pipelineCard" class="card hidden">
+          <div class="card-head">
+            <div>
+              <h2 id="projTitle">Đang tạo phim...</h2>
+              <p id="projLogline" class="muted"></p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <button id="resumeProjectBtn" class="btn btn-primary btn-sm hidden" type="button">▶ Tiếp tục tạo (giữ ảnh đã có)</button>
+              <button id="deleteProjectBtn" class="btn btn-danger-outline" type="button">Xóa phim</button>
+            </div>
+          </div>
+
+          <div class="steps-bar">
+            <div class="step-item" data-step="1">
+              <span class="step-dot">1</span>
+              <span>Viết kịch bản theo ý tưởng</span>
+            </div>
+            <div class="step-item" data-step="2">
+              <span class="step-dot">2</span>
+              <span>Sắp xếp nhân vật &amp; cảnh quay</span>
+            </div>
+            <div class="step-item" data-step="3">
+              <span class="step-dot">3</span>
+              <span>Dựng và xuất phim</span>
+            </div>
+          </div>
+
+          <div class="progress-wrap">
+            <div class="progress-track">
+              <div id="progressFill" class="progress-fill" style="width: 0%"></div>
+            </div>
+            <div class="progress-meta">
+              <span id="progressDetail">Sẵn sàng</span>
+              <span id="progressPercent">0%</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- Characters Strip -->
+        <section id="charactersCard" class="card hidden">
+          <div class="card-head">
+            <h3>Nhân vật</h3>
+          </div>
+          <div id="characterList" class="character-strip"></div>
+        </section>
+
+        <!-- Shots Grid -->
+        <section id="shotsCard" class="card hidden">
+          <div class="card-head">
+            <h3>Danh sách cảnh quay</h3>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <button id="animateProjectBtn" class="btn btn-primary btn-sm" type="button">🎬 Tạo chuyển động (giữ ảnh)</button>
+              <a id="exportPackBtn" class="btn btn-secondary btn-sm" href="#">📦 Xuất gói (.zip)</a>
+              <button id="importPackBtn" class="btn btn-secondary btn-sm" type="button">📥 Nhập clip (.zip)</button>
+              <button id="reassembleBtn" class="btn btn-secondary btn-sm" type="button">🔄 Ghép lại video</button>
+            </div>
+          </div>
+          <div id="shotGrid" class="shot-grid"></div>
+        </section>
+      </main>
+
+      <!-- Right Panel: 9:16 Video Preview -->
+      <aside class="preview-panel">
+        <div class="card preview-card">
+          <div class="card-head">
+            <h3>Xem trước (9:16)</h3>
+            <span id="durationBadge" class="badge badge-muted">0s</span>
+          </div>
+
+          <div class="phone-frame">
+            <video id="previewVideo" controls playsinline class="hidden"></video>
+            <div id="previewPlaceholder" class="preview-placeholder">
+              <div class="ph-icon">🎞️</div>
+              <div>Video thành phẩm sẽ hiện ở đây</div>
+            </div>
+          </div>
+
+          <div class="export-actions">
+            <a id="downloadMp4Btn" class="btn btn-primary btn-block disabled" href="#" download>⬇ Tải video (.mp4)</a>
+            <a id="downloadSrtBtn" class="btn btn-secondary btn-block disabled" href="#" download>📝 Tải phụ đề (.srt)</a>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- Settings Modal -->
+  <div id="settingsModal" class="modal-backdrop hidden">
+    <div class="modal">
+      <div class="modal-head">
+        <h3>⚙️ Cài đặt API &amp; Xuất phim</h3>
+        <button id="closeSettingsBtn" class="btn-icon" type="button">✕</button>
+      </div>
+      <form id="settingsForm" class="modal-body">
+        <p class="muted small">
+          Toàn bộ key chỉ lưu cục bộ trong <code>data/settings.json</code>. Để trống vẫn dùng được chế độ <strong>Demo miễn phí</strong>.
+        </p>
+
+        <div class="field-row">
+          <label for="sLlmProvider">Bộ não viết kịch bản (LLM)</label>
+          <select id="sLlmProvider">
+            <option value="gemini">Google Gemini API</option>
+            <option value="aistudio">AI Studio qua Tampermonkey (không cần key)</option>
+            <option value="openrouter">OpenRouter API (nhiều model mở)</option>
+          </select>
+        </div>
+
+        <div class="field-row" data-llm-group="aistudio">
+          <label for="sAistudioModel">Model tạo phim (AI Studio)</label>
+          <select id="sAistudioModel">
+            <option value="gemini-4-hydrogen">Hydrogen (gemini-4-hydrogen)</option>
+            <option value="gemini-helium">Helium (gemini-helium)</option>
+            <option value="gemini-4-neon">Neon (gemini-4-neon)</option>
+          </select>
+          <p class="muted small" id="bridgeStatus">Userscript: đang kiểm tra...</p>
+        </div>
+
+        <div class="field-grid" data-llm-group="gemini">
+          <div class="field-row">
+            <label for="sGeminiKey">Gemini API Key</label>
+            <input id="sGeminiKey" type="password" placeholder="AIza..." />
+          </div>
+          <div class="field-row">
+            <label for="sGeminiModel">Model tạo phim (Gemini API)</label>
+            <select id="sGeminiModel">
+              <option value="gemini-4-hydrogen">Hydrogen (gemini-4-hydrogen)</option>
+              <option value="gemini-helium">Helium (gemini-helium)</option>
+              <option value="gemini-4-neon">Neon (gemini-4-neon)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field-grid" data-llm-group="openrouter">
+          <div class="field-row">
+            <label for="sOpenrouterKey">OpenRouter API Key</label>
+            <input id="sOpenrouterKey" type="password" placeholder="sk-or-..." />
+          </div>
+          <div class="field-row">
+            <label for="sOpenrouterModel">OpenRouter Model</label>
+            <input id="sOpenrouterModel" type="text" placeholder="deepseek/deepseek-chat" />
+          </div>
+        </div>
+
+        <hr class="divider" />
+
+        <div class="field-row">
+          <label for="sImageProvider">Nguồn tạo ảnh (chế độ API Online)</label>
+          <select id="sImageProvider">
+            <option value="fal">fal.ai (cần key, có video)</option>
+            <option value="aistudio">AI Studio qua Tampermonkey (miễn phí, ảnh + Ken Burns)</option>
+          </select>
+        </div>
+        <div class="field-row" data-img-group="aistudio">
+          <label for="sAistudioImageModel">Model ảnh AI Studio</label>
+          <input id="sAistudioImageModel" type="text" placeholder="gemini-nano-banana-3" />
+        </div>
+        <div class="field-row" data-img-group="aistudio">
+          <label for="sStylePreset">Preset phong cách ảnh (đồng nhất các cảnh)</label>
+          <select id="sStylePreset">
+            <option value="donghua">3D Donghua Tổng Tài (CG sắc nét)</option>
+            <option value="kdrama">Người thật K-Drama (Live-action)</option>
+            <option value="anime">Anime Điện Ảnh</option>
+            <option value="custom">Tự viết bên dưới</option>
+          </select>
+        </div>
+        <div class="field-row" data-img-group="aistudio">
+          <label for="sImageStyle">Phong cách ảnh nhân vật (thêm vào mọi prompt)</label>
+          <textarea id="sImageStyle" rows="3"></textarea>
+        </div>
+
+        <div class="field-row" data-img-group="fal">
+          <label for="sFalKey">fal.ai API Key (tạo ảnh &amp; video Seedance / Kling / Veo)</label>
+          <input id="sFalKey" type="password" placeholder="fal_..." />
+        </div>
+        <div class="field-grid" data-img-group="fal">
+          <div class="field-row">
+            <label for="sFalImageModel">Model ảnh (fal.ai)</label>
+            <input id="sFalImageModel" type="text" />
+          </div>
+          <div class="field-row">
+            <label for="sFalVideoModel">Model video (fal.ai)</label>
+            <input id="sFalVideoModel" type="text" />
+          </div>
+        </div>
+
+        <hr class="divider" />
+
+        <div class="field-row">
+          <label for="sMotionUrl">Motion &amp; Lip-Sync Worker URL (Colab T4 miễn phí / Local GPU)</label>
+          <div class="inline-field">
+            <input id="sMotionUrl" type="text" placeholder="https://xxxx.trycloudflare.com hoặc http://127.0.0.1:7860" />
+            <button id="pingMotionBtn" class="btn btn-secondary btn-sm" type="button">Kiểm tra</button>
+          </div>
+          <span id="motionStatus" class="muted small">Để trống sẽ dùng Ken Burns. Mở <code>colab/lipsync_server.ipynb</code> trên Colab T4 free để có di chuyển hành động + nhép miệng thật!</span>
+        </div>
+        <div class="field-row">
+          <label for="sMotionMode">Chế độ chuyển động nhân vật (khi có Worker URL)</label>
+          <select id="sMotionMode">
+            <option value="auto">Tự động (cận mặt → Lip-Sync, hành động → I2V, còn lại → Cả hai)</option>
+            <option value="both">Hành động + Nhép miệng (I2V rồi Lip-Sync)</option>
+            <option value="i2v">Chỉ di chuyển hành động (Image-to-Video)</option>
+            <option value="lipsync">Chỉ nhép miệng &amp; biểu cảm mặt (Lip-Sync)</option>
+          </select>
+        </div>
+
+        <hr class="divider" />
+
+        <div class="field-row">
+          <label for="sComfyUrl">ComfyUI Server URL (tùy chọn để bro tự cắm sau)</label>
+          <div class="inline-field">
+            <input id="sComfyUrl" type="text" placeholder="http://127.0.0.1:8188" />
+            <button id="pingComfyBtn" class="btn btn-secondary btn-sm" type="button">Kiểm tra</button>
+          </div>
+          <span id="comfyStatus" class="muted small"></span>
+        </div>
+
+        <hr class="divider" />
+
+        <div class="field-grid">
+          <label class="toggle-row">
+            <input id="sSubBurnIn" type="checkbox" />
+            <span>Đốt phụ đề động tiếng Việt</span>
+          </label>
+          <label class="toggle-row">
+            <input id="sSfxEnabled" type="checkbox" />
+            <span>Thêm hiệu ứng SFX (boom/hit/whoosh)</span>
+          </label>
+          <label class="toggle-row">
+            <input id="sTtsEnabled" type="checkbox" />
+            <span>Lồng tiếng nhân vật (TTS tự động)</span>
+          </label>
+          <label class="toggle-row">
+            <input id="sXfadeEnabled" type="checkbox" />
+            <span>Chuyển cảnh mượt (xfade)</span>
+          </label>
+          <label class="toggle-row" style="grid-column: 1 / -1;">
+            <input id="sReviewBeforeMotion" type="checkbox" />
+            <span>Duyệt ảnh trước → Làm video động sau (không gọi GPU Colab khi mới tạo kịch bản/ảnh)</span>
+          </label>
+        </div>
+        <p class="muted small">
+          Mẹo: thả file nhạc nền thật vào <code>assets/bgm/drama.mp3</code> và hiệu ứng vào <code>assets/sfx/boom.mp3</code> để thay âm thanh tổng hợp.
+        </p>
+
+        <div class="field-row">
+          <label for="sBgmVolume">Âm lượng nhạc nền: <span id="bgmVolVal">25%</span></label>
+          <input id="sBgmVolume" type="range" min="0.05" max="0.8" step="0.05" value="0.25" />
+        </div>
+
+        <div class="modal-footer">
+          <button id="cancelSettingsBtn" class="btn btn-secondary" type="button">Đóng</button>
+          <button class="btn btn-primary" type="submit">Lưu cài đặt</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Edit Shot Modal -->
+  <div id="shotModal" class="modal-backdrop hidden">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h3 id="shotModalTitle">Chỉnh sửa cảnh</h3>
+        <button id="closeShotModalBtn" class="btn-icon" type="button">✕</button>
+      </div>
+      <form id="shotForm" class="modal-body">
+        <input id="editShotId" type="hidden" />
+        <div class="field-row">
+          <label for="editShotSub">Phụ đề tiếng Việt</label>
+          <textarea id="editShotSub" rows="2"></textarea>
+        </div>
+        <div class="field-grid">
+          <div class="field-row">
+            <label for="editShotMotion">Chuyển động</label>
+            <select id="editShotMotion">
+              <option value="zoom_in">Phóng to nhẹ (zoom_in)</option>
+              <option value="zoom_out">Thu nhỏ nhẹ (zoom_out)</option>
+              <option value="pan_left">Lia trái (pan_left)</option>
+              <option value="pan_right">Lia phải (pan_right)</option>
+              <option value="shake">Rung hành động (shake)</option>
+            </select>
+          </div>
+          <div class="field-row">
+            <label for="editShotSfx">Âm thanh SFX</label>
+            <select id="editShotSfx">
+              <option value="boom">Trầm nặng (boom)</option>
+              <option value="hit">Va chạm (hit)</option>
+              <option value="whoosh">Vút nhanh (whoosh)</option>
+            </select>
+          </div>
+        </div>
+        <div class="field-row">
+          <label for="editShotDur">Thời lượng (giây)</label>
+          <input id="editShotDur" type="number" step="0.5" min="1.5" max="10" />
+        </div>
+        <div class="modal-footer">
+          <button id="cancelShotBtn" class="btn btn-secondary" type="button">Hủy</button>
+          <button class="btn btn-primary" type="submit">Lưu cảnh</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

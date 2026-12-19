@@ -1,0 +1,14 @@
+{
+  "name": "ai-drama-studio",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Web Studio tạo phim ngắn AI (9:16) chạy gọn tại D:\\ai-drama-studio - Zero dependency, hỗ trợ FFmpeg + libass.",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node --watch server.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

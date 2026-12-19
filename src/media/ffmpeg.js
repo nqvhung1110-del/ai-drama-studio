@@ -1,0 +1,793 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { CACHE_DIR, FONTS_DIR, BGM_DIR, SFX_DIR } from '../store.js';
+
+const execFileAsync = promisify(execFile);
+
+// Fontconfig (libass/drawtext) trên Windows hay lỗi "Cannot load default config file".
+// Tự tạo fonts.conf trong thư mục fonts và trỏ FONTCONFIG_FILE vào đó.
+const FONTCONFIG_FILE = path.join(FONTS_DIR, 'fonts.conf');
+
+function ensureFontSetup() {
+  try {
+    fs.mkdirSync(FONTS_DIR, { recursive: true });
+    const winFonts = process.env.WINDIR ? path.join(process.env.WINDIR, 'Fonts') : null;
+    // Copy Segoe UI Bold từ Windows nếu thư mục fonts chưa có
+    if (winFonts) {
+      for (const f of ['segoeuib.ttf', 'segoeui.ttf']) {
+        const dst = path.join(FONTS_DIR, f);
+        const src = path.join(winFonts, f);
+        if (!fs.existsSync(dst) && fs.existsSync(src)) fs.copyFileSync(src, dst);
+      }
+    }
+    const esc = (v) => v.replace(/&/g, '&amp;').replace(/</g, '&lt;');
+    const dirs = [FONTS_DIR, winFonts].filter(Boolean).map((d) => `  <dir>${esc(d)}</dir>`).join('\n');
+    const conf = `<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+${dirs}
+  <cachedir>${esc(path.join(CACHE_DIR, 'fontconfig'))}</cachedir>
+</fontconfig>
+`;
+    if (!fs.existsSync(FONTCONFIG_FILE) || fs.readFileSync(FONTCONFIG_FILE, 'utf8') !== conf) {
+      fs.writeFileSync(FONTCONFIG_FILE, conf, 'utf8');
+    }
+  } catch (e) {
+    console.warn('[ffmpeg] Không tạo được fonts.conf:', e.message);
+  }
+}
+ensureFontSetup();
+
+function ffmpegEnv() {
+  return {
+    ...process.env,
+    TEMP: CACHE_DIR,
+    TMP: CACHE_DIR,
+    FONTCONFIG_FILE,
+    FONTCONFIG_PATH: FONTS_DIR
+  };
+}
+
+async function runFfmpeg(args, cwd) {
+  try {
+    await execFileAsync('ffmpeg', ['-hide_banner', ...args], {
+      cwd,
+      env: ffmpegEnv(),
+      maxBuffer: 16 * 1024 * 1024
+    });
+  } catch (err) {
+    const lines = (err?.stderr || '').toString().split('\n').map((l) => l.trim()).filter(Boolean);
+    const errLines = lines.filter((l) => /error|invalid|no such|cannot|unable|fail/i.test(l));
+    const tail = (errLines.length ? errLines : lines).slice(-6).join('\n');
+    throw new Error(`FFmpeg lỗi: ${tail || err.message}`);
+  }
+}
+
+export async function checkFfmpegAvailable() {
+  try {
+    const { stdout } = await execFileAsync('ffmpeg', ['-version'], { env: ffmpegEnv() });
+    const firstLine = (stdout || '').split('\n')[0] || '';
+    const filterRes = await execFileAsync('ffmpeg', ['-hide_banner', '-filters'], { env: ffmpegEnv() });
+    const hasLibass = /\bass\b/.test(filterRes.stdout || '');
+    return { available: true, version: firstLine.trim(), hasLibass };
+  } catch (err) {
+    return { available: false, error: err.message, hasLibass: false };
+  }
+}
+
+function getRelativeFontsDir(projectDir) {
+  const rel = path.relative(projectDir, FONTS_DIR).replace(/\\/g, '/');
+  return rel || '.';
+}
+
+function getFontFileArg(projectDir) {
+  const rel = getRelativeFontsDir(projectDir);
+  for (const name of ['segoeuib.ttf', 'segoeui.ttf']) {
+    if (fs.existsSync(path.join(FONTS_DIR, name))) {
+      return `fontfile=${rel}/${name}:`;
+    }
+  }
+  return '';
+}
+
+function wrapText(text, maxCharsPerLine = 26) {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  const lines = [];
+  let current = '';
+  for (const w of words) {
+    if (!current) {
+      current = w;
+    } else if (`${current} ${w}`.length <= maxCharsPerLine) {
+      current = `${current} ${w}`;
+    } else {
+      lines.push(current);
+      current = w;
+    }
+  }
+  if (current) lines.push(current);
+  return lines.join('\n');
+}
+
+function writeTempTxt(projectDir, name, content) {
+  const filePath = path.join(projectDir, name);
+  fs.writeFileSync(filePath, content, 'utf8');
+  return name;
+}
+
+function cleanupTempFiles(projectDir, names) {
+  for (const n of names) {
+    const fp = path.join(projectDir, n);
+    if (fs.existsSync(fp)) {
+      try { fs.unlinkSync(fp); } catch { /* ignore */ }
+    }
+  }
+}
+
+function hexToFfmpegColor(hex, fallback = '0x1e293b') {
+  const cleaned = String(hex || '').replace('#', '');
+  if (/^[0-9a-fA-F]{6}$/.test(cleaned)) return `0x${cleaned}`;
+  return fallback;
+}
+
+export async function generateCharacterCard({ character, projectDir, filename }) {
+  const fontFile = getFontFileArg(projectDir);
+  const initial = (character.name || 'N').trim().charAt(0).toUpperCase();
+  const fInit = writeTempTxt(projectDir, `_txt_ci_${character.id}.txt`, initial);
+  const fName = writeTempTxt(projectDir, `_txt_cn_${character.id}.txt`, character.name || 'Nhân vật');
+  const fRole = writeTempTxt(projectDir, `_txt_cr_${character.id}.txt`, character.role || '');
+  const accent = hexToFfmpegColor(character.color, '0x38bdf8');
+
+  const vf = [
+    `drawbox=x=0:y=0:w=512:h=16:color=${accent}:t=fill`,
+    `drawbox=x=156:y=86:w=200:h=200:color=${accent}@0.22:t=fill`,
+    `drawbox=x=156:y=86:w=200:h=200:color=${accent}:t=6`,
+    `drawtext=${fontFile}textfile=${fInit}:fontsize=96:fontcolor=white:x=(w-text_w)/2:y=138`,
+    `drawtext=${fontFile}textfile=${fName}:fontsize=40:fontcolor=white:x=(w-text_w)/2:y=334`,
+    `drawtext=${fontFile}textfile=${fRole}:fontsize=26:fontcolor=0xcbd5e1:x=(w-text_w)/2:y=398`
+  ].join(',');
+
+  try {
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi',
+      '-i', 'color=c=0x111827:s=512x512:d=1',
+      '-vf', vf,
+      '-frames:v', '1',
+      filename
+    ], projectDir);
+  } finally {
+    cleanupTempFiles(projectDir, [fInit, fName, fRole]);
+  }
+}
+
+export async function generateShotImage({
+  shot,
+  shotIndex,
+  totalShots,
+  styleLabel,
+  projectDir,
+  filename
+}) {
+  const fontFile = getFontFileArg(projectDir);
+  const bg = hexToFfmpegColor(shot.bgColor, '0x0f172a');
+  const accent = hexToFfmpegColor(shot.accentColor, '0xf59e0b');
+  const takeSuffix = shot.takeNumber > 1 ? ` · Take ${shot.takeNumber}` : '';
+
+  const fBadge = writeTempTxt(
+    projectDir,
+    `_txt_sb_${shotIndex}.txt`,
+    `CẢNH ${String(shotIndex + 1).padStart(2, '0')} / ${String(totalShots).padStart(2, '0')}${takeSuffix}`
+  );
+  const fStyle = writeTempTxt(projectDir, `_txt_ss_${shotIndex}.txt`, styleLabel || 'AI DRAMA');
+  const fCam = writeTempTxt(projectDir, `_txt_sc_${shotIndex}.txt`, shot.cameraType || 'Trung cảnh');
+  const fSpeaker = writeTempTxt(projectDir, `_txt_sp_${shotIndex}.txt`, (shot.speakerName || 'Nhân vật').toUpperCase());
+  const fNote = writeTempTxt(
+    projectDir,
+    `_txt_sn_${shotIndex}.txt`,
+    wrapText(`[DEMO 9:16] ${shot.cameraType} · ${shot.motionEffect} · SFX: ${shot.sfx}`, 30)
+  );
+
+  // Build layered moody cinema frame (no external images needed)
+  const shift = ((shotIndex * 97 + (shot.takeNumber || 1) * 41) % 180);
+  const vf = [
+    // Subtle vignette / geometric cinematic backdrop layers
+    `drawbox=x=0:y=0:w=1080:h=680:color=0x000000@0.28:t=fill`,
+    `drawbox=x=0:y=1180:w=1080:h=740:color=0x000000@0.48:t=fill`,
+    `drawbox=x=${80 + shift}:y=420:w=620:h=620:color=${accent}@0.10:t=fill`,
+    `drawbox=x=${260 - Math.floor(shift / 2)}:y=520:w=560:h=720:color=0xffffff@0.04:t=fill`,
+    // Stylized silhouette representing a framed actor
+    `drawbox=x=405:y=560:w=270:h=270:color=0xffffff@0.12:t=fill`,
+    `drawbox=x=295:y=860:w=490:h=520:color=0xffffff@0.09:t=fill`,
+    // Letterbox-style corner accents & framing lines
+    `drawbox=x=60:y=150:w=960:h=4:color=${accent}@0.75:t=fill`,
+    `drawbox=x=60:y=150:w=4:h=160:color=${accent}@0.75:t=fill`,
+    `drawbox=x=1016:y=150:w=4:h=160:color=${accent}@0.75:t=fill`,
+    // Top pills & metadata
+    `drawbox=x=60:y=185:w=360:h=64:color=${accent}@0.25:t=fill`,
+    `drawbox=x=60:y=185:w=6:h=64:color=${accent}:t=fill`,
+    `drawtext=${fontFile}textfile=${fBadge}:fontsize=32:fontcolor=white:x=88:y=200`,
+    `drawtext=${fontFile}textfile=${fStyle}:fontsize=26:fontcolor=${accent}:x=w-text_w-70:y=204`,
+    // Center actor badge & camera label
+    `drawtext=${fontFile}textfile=${fSpeaker}:fontsize=56:fontcolor=white:x=(w-text_w)/2:y=662:shadowcolor=black@0.8:shadowx=0:shadowy=4`,
+    `drawtext=${fontFile}textfile=${fCam}:fontsize=38:fontcolor=0xe2e8f0:x=(w-text_w)/2:y=945:shadowcolor=black@0.8:shadowx=0:shadowy=3`,
+    `drawbox=x=380:y=1015:w=320:h=4:color=${accent}:t=fill`,
+    `drawtext=${fontFile}textfile=${fNote}:fontsize=28:fontcolor=0x94a3b8:x=(w-text_w)/2:y=1055:line_spacing=12`,
+    // Bottom safe-zone indicator bar (subtle)
+    `drawbox=x=80:y=1420:w=920:h=2:color=0xffffff@0.15:t=fill`
+  ].join(',');
+
+  try {
+    await runFfmpeg([
+      '-y',
+      '-f', 'lavfi',
+      '-i', `color=c=${bg}:s=1080x1920:d=1`,
+      '-vf', vf,
+      '-frames:v', '1',
+      filename
+    ], projectDir);
+  } finally {
+    cleanupTempFiles(projectDir, [fBadge, fStyle, fCam, fSpeaker, fNote]);
+  }
+}
+
+export async function renderClipFromImage({
+  imageName,
+  outputName,
+  projectDir,
+  durationSec,
+  motionEffect = 'zoom_in'
+}) {
+  const dur = Math.max(1.5, Number(durationSec) || 4);
+  const frames = Math.round(dur * 30);
+
+  if (motionEffect === 'shake') {
+    const vf = `scale=1160:2062:force_original_aspect_ratio=increase,crop=1080:1920:'40+18*sin(t*30)':'71+14*cos(t*36)',setsar=1,fps=30,format=yuv420p`;
+    await runFfmpeg([
+      '-y',
+      '-loop', '1',
+      '-t', String(dur),
+      '-i', imageName,
+      '-f', 'lavfi',
+      '-t', String(dur),
+      '-i', 'anullsrc=r=48000:cl=stereo',
+      '-vf', vf,
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '22',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      '-shortest',
+      outputName
+    ], projectDir);
+    return;
+  }
+
+  let zpExpr = `z='min(zoom+0.0012,1.15)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'`;
+  if (motionEffect === 'zoom_out') {
+    zpExpr = `z='if(eq(on,1),1.15,max(1.0,zoom-0.0012))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)'`;
+  } else if (motionEffect === 'pan_left') {
+    zpExpr = `z='1.12':x='(iw-iw/zoom)*(1-on/${Math.max(1, frames)})':y='ih/2-(ih/zoom/2)'`;
+  } else if (motionEffect === 'pan_right') {
+    zpExpr = `z='1.12':x='(iw-iw/zoom)*(on/${Math.max(1, frames)})':y='ih/2-(ih/zoom/2)'`;
+  }
+
+  const vf = `scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,zoompan=${zpExpr}:d=${frames}:fps=30:s=1080x1920,setsar=1,format=yuv420p`;
+
+  await runFfmpeg([
+    '-y',
+    '-i', imageName,
+    '-f', 'lavfi',
+    '-t', String(dur),
+    '-i', 'anullsrc=r=48000:cl=stereo',
+    '-vf', vf,
+    '-t', String(dur),
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-crf', '22',
+    '-c:a', 'aac',
+    '-b:a', '128k',
+    '-shortest',
+    outputName
+  ], projectDir);
+}
+
+async function hasAudioStream(filePath) {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'error', '-select_streams', 'a', '-show_entries', 'stream=index', '-of', 'csv=p=0', filePath],
+      { env: ffmpegEnv() }
+    );
+    return Boolean((stdout || '').trim());
+  } catch {
+    return false;
+  }
+}
+
+async function getMediaDuration(filePath) {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      ['-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', filePath],
+      { env: ffmpegEnv() }
+    );
+    const d = Number((stdout || '').trim());
+    return Number.isFinite(d) && d > 0 ? d : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export async function normalizeVideoClip({ inputName, outputName, projectDir, durationSec }) {
+  const dur = Math.max(1.5, Number(durationSec) || 4);
+  const fullIn = path.join(projectDir, inputName);
+  const withAudio = await hasAudioStream(fullIn);
+  const actualDur = await getMediaDuration(fullIn);
+
+  // Nếu clip từ Colab/I2V (vd 4.56s) ngắn hơn thời lượng câu thoại (vd 6.2s),
+  // tự giãn mượt (tối đa 1.4x) + giữ khung cuối nếu còn thiếu để xfade KHÔNG bao giờ cắt cụt phim!
+  const filters = ['scale=1080:1920:force_original_aspect_ratio=increase', 'crop=1080:1920', 'setsar=1'];
+  if (actualDur > 0.2 && actualDur < dur - 0.05) {
+    const ratio = dur / actualDur;
+    const stretch = Math.min(1.4, ratio);
+    if (stretch > 1.01) {
+      filters.push(`setpts=${stretch.toFixed(4)}*PTS`);
+    }
+    const stretchedDur = actualDur * stretch;
+    if (stretchedDur < dur - 0.02) {
+      filters.push(`tpad=stop_mode=clone:stop_duration=${(dur - stretchedDur + 0.1).toFixed(3)}`);
+    }
+  }
+  // Sharpen + chỉnh màu điện ảnh nhẹ giúp clip 480x832 từ Wan2.1 upscale lên 1080x1920 sắc nét hơn
+  filters.push('eq=contrast=1.05:saturation=1.07', 'unsharp=5:5:0.45:3:3:0.2', 'fps=30', 'format=yuv420p');
+  const vf = filters.join(',');
+
+  if (withAudio) {
+    await runFfmpeg([
+      '-y',
+      '-i', inputName,
+      '-t', String(dur),
+      '-vf', vf,
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '22',
+      '-c:a', 'aac',
+      '-ar', '48000',
+      '-ac', '2',
+      '-b:a', '128k',
+      outputName
+    ], projectDir);
+  } else {
+    await runFfmpeg([
+      '-y',
+      '-i', inputName,
+      '-f', 'lavfi',
+      '-t', String(dur),
+      '-i', 'anullsrc=r=48000:cl=stereo',
+      '-t', String(dur),
+      '-vf', vf,
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '22',
+      '-c:a', 'aac',
+      '-b:a', '128k',
+      '-shortest',
+      outputName
+    ], projectDir);
+  }
+}
+
+function formatSrtTime(sec) {
+  const totalMs = Math.max(0, Math.round(sec * 1000));
+  const h = Math.floor(totalMs / 3600000);
+  const m = Math.floor((totalMs % 3600000) / 60000);
+  const s = Math.floor((totalMs % 60000) / 1000);
+  const ms = totalMs % 1000;
+  return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')},${String(ms).padStart(3, '0')}`;
+}
+
+function formatAssTime(sec) {
+  const totalCs = Math.max(0, Math.round(sec * 100));
+  const h = Math.floor(totalCs / 360000);
+  const m = Math.floor((totalCs % 360000) / 6000);
+  const s = Math.floor((totalCs % 6000) / 100);
+  const cs = totalCs % 100;
+  return `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}`;
+}
+
+function escapeAssText(text) {
+  return wrapText(text, 28)
+    .replace(/\\/g, '')
+    .replace(/\{/g, '(')
+    .replace(/\}/g, ')')
+    .replace(/\n/g, '\\N');
+}
+
+function findAssetFile(dir, preferredNames = []) {
+  try {
+    for (const name of preferredNames) {
+      for (const ext of ['.mp3', '.wav', '.m4a', '.ogg']) {
+        const fp = path.join(dir, `${name}${ext}`);
+        if (fs.existsSync(fp)) return fp;
+      }
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
+function getShotStartOffsets(shots, xfadeSec = 0) {
+  const offsets = [];
+  let cursor = 0;
+  for (let i = 0; i < shots.length; i++) {
+    const dur = Math.max(1.5, Number(shots[i].durationSec) || 4);
+    offsets.push({ start: cursor, dur });
+    cursor += dur - (i < shots.length - 1 ? xfadeSec : 0);
+  }
+  return { offsets, totalDuration: cursor };
+}
+
+function splitSubtitleBeats(text) {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length <= 8) return [words.join(' ')];
+  // Ưu tiên tách tại dấu phẩy / dấu chấm / chấm hỏi gần giữa câu
+  const mid = Math.floor(words.length / 2);
+  let splitIdx = mid;
+  for (let offset = 0; offset <= 3; offset++) {
+    for (const candidate of [mid - offset, mid + offset]) {
+      if (candidate >= 2 && candidate <= words.length - 2 && /[,.;!?…]$/.test(words[candidate - 1])) {
+        splitIdx = candidate;
+        return [words.slice(0, splitIdx).join(' '), words.slice(splitIdx).join(' ')];
+      }
+    }
+  }
+  return [words.slice(0, splitIdx).join(' '), words.slice(splitIdx).join(' ')];
+}
+
+export function writeSubtitleFiles({ projectDir, shots, xfadeSec = 0, title = '' }) {
+  const { offsets, totalDuration } = getShotStartOffsets(shots, xfadeSec);
+  const srtLines = [];
+  const assEvents = [];
+  let srtIdx = 1;
+
+  // Thẻ tên phim mở màn (vùng an toàn phía trên, 0.15s -> 1.75s)
+  const cleanTitle = String(title || '').trim();
+  if (cleanTitle && totalDuration >= 3) {
+    assEvents.push(
+      `Dialogue: 1,${formatAssTime(0.15)},${formatAssTime(Math.min(1.8, totalDuration * 0.45))},Title,,0,0,0,,{\\fad(220,280)}${escapeAssText(cleanTitle.toUpperCase())}`
+    );
+  }
+
+  shots.forEach((shot, i) => {
+    const { start: clipStart, dur } = offsets[i];
+    const leadIn = i === 0 ? 0.12 : Math.max(0.12, xfadeSec + 0.05);
+    const start = clipStart + leadIn;
+    const end = Math.max(start + 0.3, clipStart + dur - (i < shots.length - 1 ? xfadeSec * 0.45 : 0.12));
+
+    const text = String(shot.subtitleText || shot.dialogueText || '').trim();
+    if (!text) return;
+
+    const beats = splitSubtitleBeats(text);
+    const totalChars = Math.max(1, beats.reduce((acc, b) => acc + b.length, 0));
+    const span = Math.max(0.3, end - start);
+    const speakerPrefix = shot.speakerName ? `${shot.speakerName}: ` : '';
+    const animTag = '{\\fad(90,110)\\fscx93\\fscy93\\t(0,130,\\fscx100\\fscy100)}';
+    const speakerTag = shot.speakerName
+      ? `{\\c&H0064D8FF&\\fs42}${escapeAssText(shot.speakerName)}\\N{\\c&H00FFFFFF&\\fs66}`
+      : '';
+
+    let beatCursor = start;
+    beats.forEach((beat, bIdx) => {
+      const share = bIdx === beats.length - 1
+        ? end - beatCursor
+        : Math.max(0.35, (beat.length / totalChars) * span);
+      const bStart = beatCursor;
+      const bEnd = bIdx === beats.length - 1 ? end : Math.min(end, beatCursor + share);
+      beatCursor = bEnd;
+
+      srtLines.push(`${srtIdx++}\n${formatSrtTime(bStart)} --> ${formatSrtTime(bEnd)}\n${bIdx === 0 ? speakerPrefix : ''}${beat}\n`);
+      assEvents.push(
+        `Dialogue: 0,${formatAssTime(bStart)},${formatAssTime(bEnd)},Default,,0,0,0,,${animTag}${speakerTag}${escapeAssText(beat)}`
+      );
+    });
+  });
+
+  // Thẻ kết cliffhanger gọn ở góc trên (1.2s cuối phim)
+  if (totalDuration >= 6) {
+    assEvents.push(
+      `Dialogue: 1,${formatAssTime(Math.max(0, totalDuration - 1.3))},${formatAssTime(totalDuration - 0.05)},Outro,,0,0,0,,{\\fad(200,150)}Đón xem tập tiếp theo...`
+    );
+  }
+
+  const assHeader = `[Script Info]
+ScriptType: v4.00+
+PlayResX: 1080
+PlayResY: 1920
+WrapStyle: 0
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Segoe UI,66,&H00FFFFFF,&H0000FFFF,&H00000000,&HA0000000,-1,0,0,0,100,100,0,0,1,6,3,2,70,70,360,1
+Style: Title,Segoe UI,52,&H0064D8FF,&H00FFFFFF,&H00000000,&HA0000000,-1,0,0,0,100,100,1,0,1,5,3,8,70,70,220,1
+Style: Outro,Segoe UI,44,&H00E2E8F0,&H00FFFFFF,&H00000000,&H90000000,-1,1,0,0,100,100,0,0,1,4,2,8,70,70,220,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+`;
+
+  // Write UTF-8 with BOM for reliable Vietnamese recognition in libass/players
+  fs.writeFileSync(path.join(projectDir, 'captions.srt'), `\uFEFF${srtLines.join('\n')}`, 'utf8');
+  fs.writeFileSync(
+    path.join(projectDir, 'captions.ass'),
+    `\uFEFF${assHeader}${assEvents.join('\n')}\n`,
+    'utf8'
+  );
+  return { totalDuration };
+}
+
+async function generateAudioBed({
+  projectDir,
+  shots,
+  totalDuration,
+  style = 'drama',
+  bgmVolume = 0.22,
+  sfxEnabled = true,
+  xfadeSec = 0
+}) {
+  const dur = Math.max(2, Number(totalDuration) || 10);
+  const bgmGain = Math.max(0.05, Math.min(1, Number(bgmVolume) || 0.22));
+  const { offsets } = getShotStartOffsets(shots, xfadeSec);
+
+  const inputs = [];
+  const filterParts = [];
+  const realBgm = findAssetFile(BGM_DIR, [style, 'default', 'bgm']);
+  if (realBgm) {
+    inputs.push('-stream_loop', '-1', '-t', String(dur), '-i', realBgm);
+    filterParts.push(
+      `[0:a]aresample=48000,aformat=channel_layouts=stereo,afade=t=in:st=0:d=0.6,afade=t=out:st=${Math.max(0.5, dur - 1.0)}:d=1.0,volume=${bgmGain}[bgm_raw]`
+    );
+  } else {
+    // Fallback drone bed nhẹ nhàng hơn (không quá rè)
+    inputs.push(
+      '-f', 'lavfi', '-t', String(dur),
+      '-i', `aevalsrc='0.14*sin(2*PI*55*t)+0.08*sin(2*PI*82.4*t)+0.05*sin(2*PI*110*t)*(0.6+0.4*sin(2*PI*0.35*t))':s=48000:c=stereo`
+    );
+    filterParts.push(
+      `[0:a]lowpass=f=280,afade=t=in:st=0:d=0.6,afade=t=out:st=${Math.max(0.5, dur - 0.9)}:d=0.9,volume=${bgmGain}[bgm_raw]`
+    );
+  }
+
+  let nextIdx = 1;
+  const voiceLabels = [];
+  const sfxLabels = [];
+
+  // Voice tracks (TTS nhân vật)
+  shots.forEach((shot, i) => {
+    if (!shot.voicePath) return;
+    const fp = path.join(projectDir, shot.voicePath);
+    if (!fs.existsSync(fp)) return;
+    const leadIn = i === 0 ? 0.14 : Math.max(0.14, xfadeSec + 0.08);
+    const startMs = Math.max(0, Math.round((offsets[i].start + leadIn) * 1000));
+    inputs.push('-i', shot.voicePath);
+    filterParts.push(
+      `[${nextIdx}:a]aresample=48000,aformat=channel_layouts=stereo,adelay=${startMs}|${startMs}[vox${i}]`
+    );
+    voiceLabels.push(`[vox${i}]`);
+    nextIdx++;
+  });
+
+  // SFX tracks (ưu tiên file thật trong assets/sfx, fallback synthesized)
+  if (sfxEnabled) {
+    shots.forEach((shot, i) => {
+      const startMs = Math.max(0, Math.round(offsets[i].start * 1000));
+      const realSfx = findAssetFile(SFX_DIR, [shot.sfx || 'boom', 'boom']);
+      if (realSfx) {
+        inputs.push('-i', realSfx);
+        filterParts.push(
+          `[${nextIdx}:a]aresample=48000,aformat=channel_layouts=stereo,volume=0.45,adelay=${startMs}|${startMs}[sfx${i}]`
+        );
+      } else {
+        if (shot.sfx === 'boom') {
+          inputs.push(
+            '-f', 'lavfi', '-t', '0.85',
+            '-i', `aevalsrc='0.45*sin(2*PI*(105*exp(-4*t)+34)*t)*exp(-4.8*t)':s=48000:c=stereo`
+          );
+        } else if (shot.sfx === 'hit') {
+          inputs.push(
+            '-f', 'lavfi', '-t', '0.32',
+            '-i', `anoisesrc=d=0.32:c=pink:r=48000:a=0.38`
+          );
+        } else {
+          inputs.push(
+            '-f', 'lavfi', '-t', '0.45',
+            '-i', `anoisesrc=d=0.45:c=white:r=48000:a=0.18`
+          );
+        }
+        const shape = shot.sfx === 'hit'
+          ? 'lowpass=f=850,afade=t=out:st=0.04:d=0.28'
+          : shot.sfx === 'whoosh'
+            ? 'bandpass=f=650:width_type=h:w=500,afade=t=in:st=0:d=0.16,afade=t=out:st=0.16:d=0.29'
+            : 'lowpass=f=230';
+        filterParts.push(`[${nextIdx}:a]${shape},volume=0.42,adelay=${startMs}|${startMs}[sfx${i}]`);
+      }
+      sfxLabels.push(`[sfx${i}]`);
+      nextIdx++;
+    });
+  }
+
+  // Audio ducking: tự hạ nhỏ nhạc nền khi có giọng nói nhân vật
+  const finalMixInputs = [];
+  if (voiceLabels.length > 0) {
+    filterParts.push(
+      `${voiceLabels.join('')}amix=inputs=${voiceLabels.length}:duration=longest:normalize=0,apad=whole_dur=${dur}[vox_bus]`
+    );
+    filterParts.push('[vox_bus]asplit=2[vox_sc][vox_out]');
+    filterParts.push(
+      '[bgm_raw][vox_sc]sidechaincompress=threshold=0.03:ratio=5:attack=40:release=320:makeup=1[bgm_duck]'
+    );
+    finalMixInputs.push('[bgm_duck]', '[vox_out]');
+  } else {
+    finalMixInputs.push('[bgm_raw]');
+  }
+
+  if (sfxLabels.length > 0) {
+    finalMixInputs.push(...sfxLabels);
+  }
+
+  filterParts.push(
+    `${finalMixInputs.join('')}amix=inputs=${finalMixInputs.length}:duration=first:normalize=0,alimiter=limit=0.92[aout]`
+  );
+
+  await runFfmpeg([
+    '-y',
+    ...inputs,
+    '-filter_complex', filterParts.join(';'),
+    '-map', '[aout]',
+    '-t', String(dur),
+    '-c:a', 'aac',
+    '-b:a', '160k',
+    '_audio_bed.m4a'
+  ], projectDir);
+}
+
+function getXfadeTransition(style) {
+  if (style === 'action') return 'smoothleft';
+  if (style === 'romance') return 'fade';
+  if (style === 'horror') return 'fadeblack';
+  return 'fadeblack';
+}
+
+export async function assembleFinalVideo({
+  project,
+  projectDir,
+  subtitleBurnIn = true,
+  bgmVolume = 0.22,
+  sfxEnabled = true,
+  xfadeEnabled = true
+}) {
+  const validShots = (project.shots || []).filter(
+    (s) => s.clipPath && fs.existsSync(path.join(projectDir, s.clipPath))
+  );
+  if (validShots.length === 0) {
+    throw new Error('Không có cảnh video nào sẵn sàng để ghép.');
+  }
+
+  const useXfade = Boolean(xfadeEnabled && validShots.length >= 2);
+  const xfadeSec = useXfade ? 0.28 : 0;
+
+  const { totalDuration } = writeSubtitleFiles({ projectDir, shots: validShots, xfadeSec, title: project.title || '' });
+  await generateAudioBed({
+    projectDir,
+    shots: validShots,
+    totalDuration,
+    style: project.style || 'drama',
+    bgmVolume,
+    sfxEnabled,
+    xfadeSec
+  });
+
+  const fontsRel = getRelativeFontsDir(projectDir);
+
+  if (useXfade) {
+    // Gộp xfade + burn-in phụ đề ASS + mux audio trong 1 lần encode duy nhất (nhanh gấp đôi, không giảm chất lượng H.264)
+    const inputs = [];
+    const fc = [];
+    const transition = getXfadeTransition(project.style);
+    const clipDurs = [];
+    for (let i = 0; i < validShots.length; i++) {
+      const s = validShots[i];
+      const dur = Math.max(1.5, Number(s.durationSec) || 4);
+      const actualDur = await getMediaDuration(path.join(projectDir, s.clipPath));
+      clipDurs.push(dur);
+      inputs.push('-i', s.clipPath);
+      const chain = [`[${i}:v]fps=30,setsar=1,format=yuv420p`];
+      if (actualDur > 0.2 && actualDur < dur - 0.05) {
+        const stretch = Math.min(1.4, dur / actualDur);
+        if (stretch > 1.01) chain.push(`setpts=${stretch.toFixed(4)}*PTS`);
+        const stretched = actualDur * stretch;
+        if (stretched < dur - 0.02) {
+          chain.push(`tpad=stop_mode=clone:stop_duration=${(dur - stretched + 0.1).toFixed(3)}`);
+        }
+      }
+      chain.push(`trim=duration=${dur},setpts=PTS-STARTPTS[v${i}]`);
+      fc.push(chain.join(','));
+    }
+    const audioIdx = validShots.length;
+    inputs.push('-i', '_audio_bed.m4a');
+
+    let prev = '[v0]';
+    let accDur = clipDurs[0];
+    for (let i = 1; i < validShots.length; i++) {
+      const next = `[v${i}]`;
+      const isLast = i === validShots.length - 1;
+      const out = isLast ? (subtitleBurnIn ? '[vxf]' : '[vout]') : `[vx${i}]`;
+      const offset = Math.max(0.1, Number((accDur - xfadeSec).toFixed(3)));
+      fc.push(`${prev}${next}xfade=transition=${transition}:duration=${xfadeSec}:offset=${offset}${out}`);
+      prev = out;
+      accDur = offset + clipDurs[i];
+    }
+    if (subtitleBurnIn) {
+      fc.push(`[vxf]ass=captions.ass:fontsdir=${fontsRel}[vout]`);
+    }
+
+    await runFfmpeg([
+      '-y',
+      ...inputs,
+      '-filter_complex', fc.join(';'),
+      '-map', '[vout]',
+      '-map', `${audioIdx}:a:0`,
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '21',
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac',
+      '-b:a', '160k',
+      '-shortest',
+      '-movflags', '+faststart',
+      'final.mp4'
+    ], projectDir);
+  } else {
+    const concatText = validShots.map((s) => `file '${s.clipPath.replace(/'/g, "'\\''")}'`).join('\n');
+    fs.writeFileSync(path.join(projectDir, '_concat.txt'), concatText, 'utf8');
+
+    await runFfmpeg([
+      '-y',
+      '-f', 'concat',
+      '-safe', '0',
+      '-i', '_concat.txt',
+      '-c', 'copy',
+      '_merged.mp4'
+    ], projectDir);
+
+    const vfArgs = subtitleBurnIn
+      ? ['-vf', `ass=captions.ass:fontsdir=${fontsRel}`]
+      : [];
+
+    await runFfmpeg([
+      '-y',
+      '-i', '_merged.mp4',
+      '-i', '_audio_bed.m4a',
+      '-filter_complex', '[0:a][1:a]amix=inputs=2:duration=first:normalize=0[aout]',
+      '-map', '0:v:0',
+      '-map', '[aout]',
+      ...vfArgs,
+      '-c:v', 'libx264',
+      '-preset', 'veryfast',
+      '-crf', '21',
+      '-pix_fmt', 'yuv420p',
+      '-c:a', 'aac',
+      '-b:a', '160k',
+      '-movflags', '+faststart',
+      'final.mp4'
+    ], projectDir);
+  }
+
+  cleanupTempFiles(projectDir, ['_concat.txt', '_merged.mp4', '_audio_bed.m4a']);
+  return {
+    outputVideo: 'final.mp4',
+    outputSrt: 'captions.srt',
+    totalDuration: Number(totalDuration.toFixed(1))
+  };
+}

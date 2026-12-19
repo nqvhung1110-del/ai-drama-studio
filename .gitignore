@@ -1,0 +1,12 @@
+# Bảo vệ API key và dữ liệu phim cục bộ (không đẩy lên GitHub)
+data/
+storage/
+.cache/
+fonts/
+assets/
+*.zip
+*.mp4
+*.mp3
+*.wav
+*.tmp
+node_modules/
