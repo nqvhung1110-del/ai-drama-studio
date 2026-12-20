@@ -11,7 +11,7 @@ Tài liệu này giúp đối chiếu nhanh 2 đầu của Bridge mỗi khi ch�
 ---
 
 ## 2. Trạng thái hiện tại
-- **Phiên bản userscript:** `v2.3.0` (hiển thị trên bảng: `Drama Bridge v2.3 (3456)`)
+- **Phiên bản userscript:** `v2.4.0` (hiển thị trên bảng: `Drama Bridge v2.4 (3456)`)
 - **Model viết kịch bản (LLM):** chỉ dùng 3 model:
   1. `gemini-4-hydrogen` (mặc định)
   2. `gemini-helium`
@@ -24,6 +24,7 @@ Tài liệu này giúp đối chiếu nhanh 2 đầu của Bridge mỗi khi ch�
 ## 3. Lịch sử sửa lỗi Bridge (để sau này đối chiếu)
 | Phiên bản | Nội dung | File |
 | --- | --- | --- |
+| `v2.4.0` | Dung hợp từ Bridge v2.6.15: Auto-WAA (`ensureWaaReady`), nút `Giu tab` (WebAudio chống ngủ tab), `Think: Low/Med/High`, `Sau nhu Neon`, KeepAlive ping 15s, tự làm mới WAA khi `401/403`, smart retry `429/503` & bọc ngữ cảnh kịch bản nếu trả rỗng. | `userscript/aistudio-drama-bridge.user.js` |
 | `v2.1.0` | Thêm xử lý tạo ảnh (`job.kind === "image"`), bỏ `4-carbon`, chuẩn hóa base64 URL-safe, thêm `/bridge/ping`, nâng limit `/bridge/done` lên `30 MB`. | `userscript`, `server.js`, `src/adapters/bridge.js` |
 | `v2.1.1` | Bỏ `thinkingConfig` `[1, null, null, 3]` khi vẽ ảnh để hết lỗi `HTTP 400: Thinking level is not supported`. | `userscript` |
 | `v2.1.2` | Thêm chốt `W.__dramaBridgeInstanceActive` chống 2 bản script chạy trùng, ghi rõ thiếu `key/svc/snap`. | `userscript` |

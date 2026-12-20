@@ -51,6 +51,7 @@ export const DEFAULT_SETTINGS = {
   motionServerUrl: '',
   motionMode: 'auto', // 'auto' | 'both' | 'i2v' | 'lipsync'
   motionQuality: 'balanced', // 'fast' | 'balanced' | 'high'
+  reviewScriptFirst: false,
   reviewBeforeMotion: false,
   defaultDuration: 20,
   defaultStyle: 'drama',
@@ -65,7 +66,14 @@ export const DEFAULT_SETTINGS = {
 function readJson(filePath, fallback) {
   try {
     if (!fs.existsSync(filePath)) return fallback;
-    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    const raw = fs.readFileSync(filePath, 'utf8');
+    try {
+      return JSON.parse(raw);
+    } catch {
+      // Tự loại dấu phẩy thừa nếu người dùng sửa tay settings.json
+      const cleaned = raw.replace(/,\s*([}\]])/g, '$1');
+      return JSON.parse(cleaned);
+    }
   } catch {
     return fallback;
   }

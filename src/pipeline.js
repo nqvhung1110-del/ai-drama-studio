@@ -41,6 +41,17 @@ function fileExistsInDir(dir, relName) {
   return Boolean(relName && fs.existsSync(path.join(dir, relName)));
 }
 
+function formatColabStage(stage) {
+  const map = {
+    queued: 'Đang xếp hàng GPU',
+    i2v: 'Wan2.1 I2V (tạo chuyển động)',
+    lipsync: 'Lip-Sync (nhép miệng)',
+    'lipsync-crop': 'Lip-Sync tách mặt người nói',
+    done: 'Đang tải clip về máy'
+  };
+  return map[String(stage || '').toLowerCase()] || String(stage || 'Đang xử lý GPU');
+}
+
 function runProjectPipeline(projectId, { resume = false } = {}) {
   if (activeJobs.has(projectId)) {
     const err = new Error('Phim này đang được xử lý, vui lòng chờ hoàn tất.');
@@ -78,7 +89,9 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
           duration: project.duration,
           dialogueLang: project.dialogueLang,
           mode,
-          settings
+          settings,
+          lockedCharacters: project.lockedCharacters || [],
+          previousLogline: project.previousLogline || ''
         });
         if (!getProject(projectId)) return;
 
@@ -94,6 +107,21 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
             percent: 28
           }
         });
+
+        // Chế độ 2 bước: dừng lại cho người dùng duyệt/sửa kịch bản, thoại, vị trí người nói trước khi vẽ ảnh & chạy GPU
+        if (settings.reviewScriptFirst && mode !== 'mock') {
+          updateProject(projectId, {
+            status: 'review_script',
+            error: null,
+            progress: {
+              step: 1,
+              label: 'Chờ duyệt kịch bản & diễn xuất',
+              detail: 'Xem hoặc sửa lời thoại, cảm xúc & vị trí người nói → bấm "Duyệt xong → Vẽ & Dựng phim"',
+              percent: 28
+            }
+          });
+          return;
+        }
       } else {
         project = updateProject(projectId, {
           status: 'running',
@@ -113,7 +141,7 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
         if (!getProject(projectId)) return;
         const ch = updatedChars[i];
         const expectedAvatar = `char_${ch.id}.png`;
-        if (resume && fileExistsInDir(projectDir, ch.avatarPath || expectedAvatar)) {
+        if (fileExistsInDir(projectDir, ch.avatarPath || expectedAvatar)) {
           updatedChars[i] = { ...ch, avatarPath: ch.avatarPath || expectedAvatar };
           continue;
         }
@@ -137,6 +165,22 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
       }
 
       const updatedShots = [...(project.shots || [])];
+      const canOverlapMotion = Boolean(
+        mode === 'api' &&
+        settings.imageProvider === 'aistudio' &&
+        settings.motionServerUrl &&
+        String(settings.motionServerUrl).trim() &&
+        !settings.reviewBeforeMotion
+      );
+      let pendingMotionTask = null;
+
+      const flushPendingMotion = async () => {
+        if (!pendingMotionTask) return;
+        const task = pendingMotionTask;
+        pendingMotionTask = null;
+        await task;
+      };
+
       for (let i = 0; i < updatedShots.length; i++) {
         if (!getProject(projectId)) return;
         const takeTag = `t${updatedShots[i].takeNumber || 1}`;
@@ -170,7 +214,9 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
           progress: {
             step: 2,
             label: resume ? 'Tiếp tục các cảnh còn thiếu...' : 'Sắp xếp nhân vật và cảnh quay...',
-            detail: `Đang tạo cảnh ${i + 1}/${updatedShots.length} (${shot.cameraType})`,
+            detail: canOverlapMotion
+              ? `Đang chuẩn bị Cảnh ${i + 1}/${updatedShots.length} (song song Colab render cảnh trước)`
+              : `Đang tạo cảnh ${i + 1}/${updatedShots.length} (${shot.cameraType})`,
             percent: pct
           }
         });
@@ -180,7 +226,7 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
           if (resume && hasVoice) {
             const voiceFile = shot.voicePath || defaultVoice;
             const dur = shot.voiceDuration || await getAudioDuration(path.join(projectDir, voiceFile));
-            const targetDur = dur > 0 ? Math.max(2.2, Math.min(10, Number((dur + 0.55).toFixed(1)))) : shot.durationSec;
+            const targetDur = dur > 0 ? Math.max(2.0, Math.min(10, Number((dur + 0.25).toFixed(1)))) : shot.durationSec;
             shot = { ...shot, voicePath: voiceFile, voiceDuration: dur || shot.voiceDuration, durationSec: targetDur };
           } else {
             const speaker = getShotCharacters(shot, updatedChars)[0] || updatedChars[i % Math.max(1, updatedChars.length)];
@@ -194,7 +240,7 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
               motionServerUrl: settings.motionServerUrl || ''
             });
             if (tts) {
-              const targetDur = Math.max(2.2, Math.min(10, Number((tts.durationSec + 0.55).toFixed(1))));
+              const targetDur = Math.max(2.0, Math.min(10, Number((tts.durationSec + 0.25).toFixed(1))));
               shot = {
                 ...shot,
                 voicePath: tts.audioPath,
@@ -208,7 +254,7 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
           updateProject(projectId, { shots: updatedShots });
         }
 
-        // 2. Tạo ảnh (chỉ gọi AI khi ảnh chưa tồn tại!) + render clip
+        // 2. Tạo ảnh (chỉ gọi AI khi ảnh chưa tồn tại!) + render clip (có Pipeline Overlap với Colab GPU)
         let imgPath = shot.imagePath || defaultImg;
         let clipPath = shot.clipPath || defaultClip;
         let media = null;
@@ -223,16 +269,6 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
             });
           }
         } else {
-          if (settings.motionServerUrl && !settings.reviewBeforeMotion) {
-            updateProject(projectId, {
-              progress: {
-                step: 2,
-                label: `Cảnh ${i + 1}/${updatedShots.length}: Vẽ ảnh + render Wan2.1...`,
-                detail: 'Colab GPU đang render chuyển động (~1–2 phút/cảnh, không phải bị treo)',
-                percent: pct
-              }
-            });
-          }
           media = await generateShotMedia({
             shot: withLooks(shot, updatedChars),
             shotIndex: i,
@@ -242,23 +278,99 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
             projectDir,
             mode,
             settings,
-            referencePaths: getShotRefPaths(shot, updatedChars)
+            referencePaths: getShotRefPaths(shot, updatedChars),
+            deferWorkerMotion: canOverlapMotion
           });
           imgPath = media.imagePath;
           clipPath = media.clipPath;
         }
 
-        updatedShots[i] = {
-          ...shot,
-          imagePath: imgPath,
-          clipPath,
-          motionApplied: media ? Boolean(media.motionApplied) : Boolean(shot.motionApplied),
-          motionModeUsed: media ? (media.motionModeUsed || null) : (shot.motionModeUsed || null),
-          motionError: media ? (media.motionError || null) : (shot.motionError || null),
-          status: 'done'
-        };
-        updateProject(projectId, { shots: updatedShots });
+        if (media?.deferred) {
+          // Lưu ngay ảnh vừa vẽ xong lên UI, chờ Colab render xong cảnh trước (nếu có) rồi đẩy cảnh này chạy nền song song!
+          updatedShots[i] = { ...shot, imagePath: imgPath, clipPath, status: 'rendering' };
+          updateProject(projectId, { shots: updatedShots });
+          await flushPendingMotion();
+
+          const capturedIdx = i;
+          const capturedShot = { ...shot, imagePath: imgPath, clipPath };
+          const capturedImgFull = path.join(projectDir, imgPath);
+          const capturedVoiceFull = capturedShot.voicePath ? path.join(projectDir, capturedShot.voicePath) : null;
+          const capturedRawName = media.rawVideoName || `shot_${capturedIdx}_${takeTag}_raw.mp4`;
+          const capturedRawFull = path.join(projectDir, capturedRawName);
+
+          pendingMotionTask = (async () => {
+            let motionApplied = false;
+            let motionModeUsed = null;
+            let motionError = null;
+            try {
+              const animRes = await animateShotWithWorker({
+                serverUrl: settings.motionServerUrl,
+                motionMode: settings.motionMode || 'auto',
+                motionQuality: settings.motionQuality || 'balanced',
+                style: project.style || 'drama',
+                shot: capturedShot,
+                imagePath: capturedImgFull,
+                voicePath: capturedVoiceFull,
+                outputPath: capturedRawFull,
+                onProgress: ({ stage, elapsedSec }) => {
+                  updateProject(projectId, {
+                    progress: {
+                      step: 2,
+                      label: `Colab GPU · Cảnh ${capturedIdx + 1}/${updatedShots.length}: ${formatColabStage(stage)}`,
+                      detail: `Đã chạy ${Math.round(elapsedSec)}s (tự cập nhật thời gian thực)`,
+                      percent: Math.min(84, 34 + Math.round(((capturedIdx + 0.5) / updatedShots.length) * 46))
+                    }
+                  });
+                }
+              });
+              await normalizeVideoClip({
+                inputName: capturedRawName,
+                outputName: clipPath,
+                projectDir,
+                durationSec: capturedShot.durationSec,
+                impactFlash: (project.style || 'drama') === 'action' || capturedShot.sfx === 'hit'
+              });
+              try { if (fs.existsSync(capturedRawFull)) fs.unlinkSync(capturedRawFull); } catch { /* ignore */ }
+              motionApplied = true;
+              motionModeUsed = animRes?.modeUsed || 'both';
+            } catch (err) {
+              motionError = err.message || 'Lỗi không xác định từ Motion Worker.';
+              console.warn(`[pipeline] Overlap Motion Worker lỗi ở cảnh ${capturedIdx + 1}, chuyển sang Ken Burns:`, motionError);
+              try { if (fs.existsSync(capturedRawFull)) fs.unlinkSync(capturedRawFull); } catch { /* ignore */ }
+              await renderClipFromImage({
+                imageName: imgPath,
+                outputName: clipPath,
+                projectDir,
+                durationSec: capturedShot.durationSec,
+                motionEffect: capturedShot.motionEffect
+              });
+            }
+            updatedShots[capturedIdx] = {
+              ...updatedShots[capturedIdx],
+              imagePath: imgPath,
+              clipPath,
+              motionApplied,
+              motionModeUsed,
+              motionError,
+              status: 'done'
+            };
+            updateProject(projectId, { shots: updatedShots });
+          })();
+        } else {
+          updatedShots[i] = {
+            ...shot,
+            imagePath: imgPath,
+            clipPath,
+            motionApplied: media ? Boolean(media.motionApplied) : Boolean(shot.motionApplied),
+            motionModeUsed: media ? (media.motionModeUsed || null) : (shot.motionModeUsed || null),
+            motionError: media ? (media.motionError || null) : (shot.motionError || null),
+            status: 'done'
+          };
+          updateProject(projectId, { shots: updatedShots });
+        }
       }
+      // Chờ cảnh cuối cùng hoàn tất render trên Colab GPU trước khi ghép phim
+      await flushPendingMotion();
 
       // Step 3: Assemble final MP4
       if (!getProject(projectId)) return;
@@ -473,7 +585,7 @@ export function startReassemble(projectId) {
             motionServerUrl: settings.motionServerUrl || ''
           });
           if (tts) {
-            const minDur = Math.max(2.2, Math.min(10, Number((tts.durationSec + 0.55).toFixed(1))));
+            const minDur = Math.max(2.0, Math.min(10, Number((tts.durationSec + 0.25).toFixed(1))));
             const nextDur = Math.max(Number(s.durationSec) || 0, minDur);
             shots[i] = {
               ...s,
@@ -638,7 +750,17 @@ export function startAnimateExistingProject(projectId) {
             shot,
             imagePath: imgPath,
             voicePath,
-            outputPath: rawPath
+            outputPath: rawPath,
+            onProgress: ({ stage, elapsedSec }) => {
+              updateProject(projectId, {
+                progress: {
+                  step: 2,
+                  label: `Colab GPU · Cảnh ${i + 1}/${shots.length}: ${formatColabStage(stage)}`,
+                  detail: `Đã chạy ${Math.round(elapsedSec)}s · giữ nguyên ảnh gốc`,
+                  percent: Math.min(82, 10 + Math.round(((i + 0.5) / Math.max(1, shots.length)) * 70))
+                }
+              });
+            }
           });
           await normalizeVideoClip({
             inputName: rawName,
@@ -648,7 +770,7 @@ export function startAnimateExistingProject(projectId) {
             impactFlash: project.style === 'action' || shot.sfx === 'hit'
           });
           try { fs.unlinkSync(rawPath); } catch { /* ignore */ }
-          shots[i] = { ...shot, clipPath: clipName, motionApplied: true, motionModeUsed: res?.modeUsed || 'both', needsRerender: false, status: 'done' };
+          shots[i] = { ...shot, clipPath: clipName, motionApplied: true, motionModeUsed: res?.modeUsed || 'both', motionError: null, needsRerender: false, status: 'done' };
           successCount++;
           project = updateProject(projectId, { shots });
         } catch (err) {
@@ -763,7 +885,17 @@ export function startAnimateSingleShot(projectId, shotId) {
           shot,
           imagePath: imgPath,
           voicePath,
-          outputPath: rawPath
+          outputPath: rawPath,
+          onProgress: ({ stage, elapsedSec }) => {
+            updateProject(projectId, {
+              progress: {
+                step: 2,
+                label: `Colab GPU · Cảnh ${idx + 1}: ${formatColabStage(stage)}`,
+                detail: `Đã chạy ${Math.round(elapsedSec)}s (0 tốn token vẽ ảnh)`,
+                percent: Math.min(78, 35 + Math.round(Math.min(elapsedSec, 90) / 90 * 40))
+              }
+            });
+          }
         });
         await normalizeVideoClip({
           inputName: rawName,

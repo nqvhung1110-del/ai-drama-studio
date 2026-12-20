@@ -31,6 +31,7 @@ const MODE_LABELS = {
 const STATUS_LABELS = {
   queued: 'Chờ',
   running: 'Đang làm',
+  review_script: 'Chờ duyệt',
   completed: 'Xong',
   error: 'Lỗi'
 };
@@ -223,10 +224,20 @@ function renderActiveProject() {
     errEl.classList.add('hidden');
   }
 
+  const approveBtn = $('#approveScriptBtn');
+  if (approveBtn) {
+    approveBtn.classList.toggle('hidden', !(p.status === 'review_script' && !p.isRunning));
+  }
+
   const resumeBtn = $('#resumeProjectBtn');
   if (resumeBtn) {
     const canResume = p.status === 'error' && !p.isRunning && ((p.characters && p.characters.length > 0) || (p.shots && p.shots.length > 0));
     resumeBtn.classList.toggle('hidden', !canResume);
+  }
+  const sequelBtn = $('#sequelProjectBtn');
+  if (sequelBtn) {
+    const canSequel = !p.isRunning && Array.isArray(p.characters) && p.characters.length > 0;
+    sequelBtn.classList.toggle('hidden', !canSequel);
   }
 
   // Pipeline steps
@@ -241,7 +252,11 @@ function renderActiveProject() {
 
   const pct = p.progress?.percent ?? (isCompleted ? 100 : 0);
   $('#progressFill').style.width = `${pct}%`;
-  $('#progressDetail').textContent = p.progress?.detail || p.progress?.label || '';
+  const progLabel = p.progress?.label || '';
+  const progDetail = p.progress?.detail || '';
+  $('#progressDetail').textContent = progLabel && progDetail && progLabel !== progDetail
+    ? `${progLabel} — ${progDetail}`
+    : (progDetail || progLabel || '');
   $('#progressPercent').textContent = `${pct}%`;
 
   // Characters (tránh nháy ảnh khi polling 1s)
@@ -275,23 +290,34 @@ function renderActiveProject() {
     $('#shotsCard').classList.remove('hidden');
     const shotsSig = JSON.stringify([
       Boolean(p.isRunning),
-      shots.map((s) => [s.id, s.imageUrl || '', s.durationSec, s.takeNumber, s.cameraType, s.motionEffect, s.subtitleText, s.status, Boolean(s.motionApplied), s.motionError || ''])
+      shots.map((s) => [s.id, s.imageUrl || '', s.clipUrl || '', s.voiceUrl || '', s.durationSec, s.takeNumber, s.cameraType, s.motionEffect, s.subtitleText, s.narrativeBeat || '', s.speakerPosition || '', s.emotion || '', s.status, Boolean(s.motionApplied), s.motionError || ''])
     ]);
     if (shotsSig !== state.lastShotsSig) {
       state.lastShotsSig = shotsSig;
       $('#shotGrid').innerHTML = shots
         .map((s, idx) => {
           const disabled = p.isRunning ? 'disabled' : '';
+          const posTag = s.speakerPosition && s.speakerPosition !== 'auto' ? ` · 🎯 ${s.speakerPosition}` : '';
+          const beatHtml = s.narrativeBeat ? `<div class="muted small" style="font-size:11px;margin:2px 0 4px;line-height:1.3;">${escapeHtml(s.narrativeBeat)}</div>` : '';
+          const playOverlay = s.clipUrl
+            ? `<button type="button" class="btn-play-clip" data-clip="${escapeHtml(s.clipUrl)}" title="Bấm để xem trực tiếp clip động cảnh này" style="position:absolute;right:8px;bottom:8px;padding:4px 8px;border-radius:999px;border:1px solid rgba(255,255,255,.35);background:rgba(15,23,42,.82);color:#fff;font-size:11px;font-weight:700;cursor:pointer;">▶ Xem clip</button>`
+            : '';
+          const voiceBtn = s.voiceUrl
+            ? `<button type="button" class="btn btn-secondary btn-sm btn-play-voice" data-voice="${escapeHtml(s.voiceUrl)}" title="Nghe thử giọng cảnh này">🔊 Giọng</button>`
+            : '';
           return `
           <div class="shot-card">
-            <div class="shot-thumb-wrap">
+            <div class="shot-thumb-wrap" style="position:relative;">
               ${s.imageUrl ? `<img src="${escapeHtml(s.imageUrl)}" alt="Cảnh ${idx + 1}" />` : ''}
               <span class="shot-badge">Cảnh ${idx + 1} · ${s.durationSec}s${s.takeNumber > 1 ? ` · T${s.takeNumber}` : ''}</span>
+              ${playOverlay}
             </div>
             <div class="shot-body">
-              <div class="shot-meta">${escapeHtml(s.cameraType)} · ${escapeHtml(s.motionEffect)} ${s.motionApplied ? '<span style="color:#4ade80;font-weight:700;">· 🎬 Video AI</span>' : (s.motionError ? `<span style="color:#f87171;font-weight:700;" title="${escapeHtml(s.motionError)}">· ⚠️ Lỗi AI (Ken Burns)</span>` : '<span style="color:#fbbf24;">· Ảnh tĩnh</span>')}</div>
+              <div class="shot-meta">${escapeHtml(s.cameraType)} · ${escapeHtml(s.motionEffect)}${posTag} ${s.motionApplied ? '<span style="color:#4ade80;font-weight:700;">· 🎬 Video AI</span>' : (s.motionError ? `<span style="color:#f87171;font-weight:700;" title="${escapeHtml(s.motionError)}">· ⚠️ Lỗi AI (Ken Burns)</span>` : '<span style="color:#fbbf24;">· Ảnh tĩnh</span>')}</div>
+              ${beatHtml}
               <div class="shot-sub">${escapeHtml(s.subtitleText)}</div>
               <div class="shot-actions">
+                ${voiceBtn}
                 <button type="button" class="btn btn-secondary btn-sm btn-edit-shot" data-id="${escapeHtml(s.id)}" ${disabled}>✏️ Sửa</button>
                 <button type="button" class="btn btn-secondary btn-sm btn-reroll-shot" data-id="${escapeHtml(s.id)}" ${disabled}>🔄 Vẽ lại</button>
                 <button type="button" class="btn btn-secondary btn-sm btn-animate-shot" data-id="${escapeHtml(s.id)}" ${disabled}>🎬 Động lại</button>
@@ -301,6 +327,44 @@ function renderActiveProject() {
           </div>`;
         })
         .join('');
+
+      $$('.btn-play-clip').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const wrap = btn.closest('.shot-thumb-wrap');
+          const existing = wrap.querySelector('video.shot-inline-vid');
+          if (existing) {
+            existing.pause();
+            existing.remove();
+            const img = wrap.querySelector('img');
+            if (img) img.style.display = '';
+            btn.textContent = '▶ Xem clip';
+            return;
+          }
+          const img = wrap.querySelector('img');
+          if (img) img.style.display = 'none';
+          const v = document.createElement('video');
+          v.className = 'shot-inline-vid';
+          v.src = btn.dataset.clip;
+          v.controls = true;
+          v.autoplay = true;
+          v.loop = true;
+          v.playsInline = true;
+          v.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block;';
+          wrap.insertBefore(v, wrap.firstChild);
+          btn.textContent = '⏹ Đóng clip';
+        });
+      });
+      $$('.btn-play-voice').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          if (window._shotVoicePlayer) {
+            try { window._shotVoicePlayer.pause(); } catch {}
+          }
+          const a = new Audio(btn.dataset.voice);
+          window._shotVoicePlayer = a;
+          a.play().catch(() => showToast('Không phát được file giọng.'));
+        });
+      });
 
       $$('.btn-edit-shot').forEach((btn) => {
         btn.addEventListener('click', () => openShotModal(btn.dataset.id));
@@ -451,6 +515,29 @@ async function rerollShot(shotId) {
   }
 }
 
+async function createSequelEpisode() {
+  if (!state.activeProjectId) return;
+  const customIdea = prompt('Nhập ý tưởng ngắn cho Tập tiếp theo (hoặc để trống để AI tự nối tiếp sau cú kết tập trước):', '');
+  if (customIdea === null) return;
+  try {
+    const p = await api(`/api/projects/${state.activeProjectId}/sequel`, {
+      method: 'POST',
+      body: JSON.stringify({ idea: customIdea.trim(), duration: state.options.duration })
+    });
+    state.projects.unshift(p);
+    state.activeProjectId = p.id;
+    state.activeProject = p;
+    state.lastCharsSig = '';
+    state.lastShotsSig = '';
+    renderProjectList();
+    renderActiveProject();
+    managePolling(p);
+    showToast(`Đang tạo ${p.title} (giữ nguyên dàn nhân vật & chân dung)!`);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
 async function resumeActiveProject() {
   if (!state.activeProjectId) return;
   try {
@@ -567,13 +654,43 @@ function openShotModal(shotId) {
   $('#editShotId').value = s.id;
   $('#shotModalTitle').textContent = `Chỉnh sửa Cảnh ${s.orderIndex + 1}`;
   $('#editShotSub').value = s.subtitleText || '';
+  $('#editShotBeat').value = s.narrativeBeat || '';
+  $('#editShotPos').value = s.speakerPosition || 'auto';
+  $('#editShotEmotion').value = s.emotion || 'calm';
   $('#editShotMotion').value = s.motionEffect || 'zoom_in';
   $('#editShotSfx').value = s.sfx || 'boom';
   $('#editShotDur').value = s.durationSec || 4;
+  const gSlider = $('#editShotGuidance');
+  const gVal = $('#editShotGuidanceVal');
+  if (gSlider && gVal) {
+    if (typeof s.motionGuidance === 'number') {
+      gSlider.value = s.motionGuidance;
+      gSlider.dataset.isAuto = '0';
+      gVal.textContent = String(s.motionGuidance);
+    } else {
+      gSlider.value = 4.2;
+      gSlider.dataset.isAuto = '1';
+      gVal.textContent = 'Tự động';
+    }
+  }
+  const audioWrap = $('#editShotAudioWrap');
+  const audioEl = $('#editShotAudio');
+  if (audioWrap && audioEl) {
+    if (s.voiceUrl) {
+      audioEl.src = s.voiceUrl;
+      audioWrap.classList.remove('hidden');
+    } else {
+      audioEl.pause();
+      audioEl.removeAttribute('src');
+      audioWrap.classList.add('hidden');
+    }
+  }
   $('#shotModal').classList.remove('hidden');
 }
 
 function closeShotModal() {
+  const audioEl = $('#editShotAudio');
+  if (audioEl) audioEl.pause();
   $('#shotModal').classList.add('hidden');
 }
 
@@ -581,12 +698,18 @@ async function saveShotEdit(e) {
   e.preventDefault();
   const shotId = $('#editShotId').value;
   try {
-    const p = await api(`/api/projects/${state.activeProjectId}/shots/${shotId}`, {
+      const gSlider = $('#editShotGuidance');
+      const motionGuidance = gSlider && gSlider.dataset.isAuto === '0' ? Number(gSlider.value) : null;
+      const p = await api(`/api/projects/${state.activeProjectId}/shots/${shotId}`, {
       method: 'PATCH',
       body: JSON.stringify({
         subtitleText: $('#editShotSub').value,
+        narrativeBeat: $('#editShotBeat').value,
+        speakerPosition: $('#editShotPos').value,
+        emotion: $('#editShotEmotion').value,
         motionEffect: $('#editShotMotion').value,
         sfx: $('#editShotSfx').value,
+        motionGuidance,
         durationSec: Number($('#editShotDur').value)
       })
     });
@@ -609,6 +732,44 @@ function syncSettingsVisibility() {
   $$('[data-img-group]').forEach((el) => {
     el.classList.toggle('hidden', el.dataset.imgGroup !== img);
   });
+}
+
+async function refreshAudioAssetsList() {
+  const el = $('#audioAssetsList');
+  if (!el) return;
+  try {
+    const data = await api('/api/assets/audio');
+    const bgmTxt = (data.bgm || []).length ? data.bgm.join(', ') : 'chưa có (dùng mặc định)';
+    const sfxTxt = (data.sfx || []).length ? data.sfx.join(', ') : 'chưa có (dùng mặc định)';
+    el.textContent = `BGM: ${bgmTxt} | SFX: ${sfxTxt}`;
+  } catch {
+    el.textContent = '';
+  }
+}
+
+function uploadAudioAsset(kind, slot) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'audio/*,.mp3,.wav,.m4a,.ogg';
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    showToast(`Đang tải ${kind.toUpperCase()} (${slot})...`);
+    try {
+      const res = await fetch(`/api/assets/audio?kind=${encodeURIComponent(kind)}&name=${encodeURIComponent(slot)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': file.type || 'audio/mpeg' },
+        body: file
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      await refreshAudioAssetsList();
+      showToast(`Đã lưu ${kind.toUpperCase()}: ${data.file}!`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+  input.click();
 }
 
 async function openSettings() {
@@ -646,10 +807,14 @@ async function openSettings() {
     $('#sSfxEnabled').checked = Boolean(s.sfxEnabled);
     $('#sTtsEnabled').checked = s.ttsEnabled !== false;
     $('#sXfadeEnabled').checked = s.xfadeEnabled !== false;
+    $('#sReviewScriptFirst').checked = Boolean(s.reviewScriptFirst);
     $('#sReviewBeforeMotion').checked = Boolean(s.reviewBeforeMotion);
+    const quickRev = $('#quickReviewScript');
+    if (quickRev) quickRev.checked = Boolean(s.reviewScriptFirst);
     $('#sBgmVolume').value = s.bgmVolume ?? 0.25;
     $('#bgmVolVal').textContent = `${Math.round((s.bgmVolume ?? 0.25) * 100)}%`;
     $('#comfyStatus').textContent = '';
+    refreshAudioAssetsList();
     syncSettingsVisibility();
     $('#settingsModal').classList.remove('hidden');
   } catch (err) {
@@ -688,6 +853,7 @@ async function saveSettingsForm(e) {
         sfxEnabled: $('#sSfxEnabled').checked,
         ttsEnabled: $('#sTtsEnabled').checked,
         xfadeEnabled: $('#sXfadeEnabled').checked,
+        reviewScriptFirst: $('#sReviewScriptFirst').checked,
         reviewBeforeMotion: $('#sReviewBeforeMotion').checked,
         bgmVolume: Number($('#sBgmVolume').value)
       })
@@ -695,6 +861,8 @@ async function saveSettingsForm(e) {
     closeSettings();
     const quickQ = $('#quickMotionQuality');
     if (quickQ) quickQ.value = $('#sMotionQuality').value;
+    const quickRev = $('#quickReviewScript');
+    if (quickRev) quickRev.checked = $('#sReviewScriptFirst').checked;
     showToast('Đã lưu cài đặt!');
   } catch (err) {
     showToast(err.message);
@@ -745,7 +913,9 @@ function init() {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   });
   $('#clearErrorsBtn').addEventListener('click', clearErrorProjects);
+  $('#approveScriptBtn').addEventListener('click', resumeActiveProject);
   $('#resumeProjectBtn').addEventListener('click', resumeActiveProject);
+  $('#sequelProjectBtn').addEventListener('click', createSequelEpisode);
   $('#deleteProjectBtn').addEventListener('click', deleteActiveProject);
   $('#animateProjectBtn').addEventListener('click', animateActiveProject);
   $('#importPackBtn').addEventListener('click', importClipsZip);
@@ -763,6 +933,21 @@ function init() {
   });
   $('#pingMotionBtn').addEventListener('click', pingMotion);
   $('#pingComfyBtn').addEventListener('click', pingComfy);
+  $('#uploadBgmBtn')?.addEventListener('click', () => uploadAudioAsset('bgm', $('#bgmSlot').value));
+  $('#uploadSfxBtn')?.addEventListener('click', () => uploadAudioAsset('sfx', $('#sfxSlot').value));
+  const gSlider = $('#editShotGuidance');
+  const gVal = $('#editShotGuidanceVal');
+  if (gSlider && gVal) {
+    gSlider.addEventListener('input', () => {
+      gSlider.dataset.isAuto = '0';
+      gVal.textContent = gSlider.value;
+    });
+    $('#resetShotGuidanceBtn')?.addEventListener('click', () => {
+      gSlider.value = 4.2;
+      gSlider.dataset.isAuto = '1';
+      gVal.textContent = 'Tự động';
+    });
+  }
   $('#sBgmVolume').addEventListener('input', (e) => {
     $('#bgmVolVal').textContent = `${Math.round(Number(e.target.value) * 100)}%`;
   });
@@ -787,9 +972,25 @@ function init() {
     });
   }
 
+  const quickRev = $('#quickReviewScript');
+  if (quickRev) {
+    quickRev.addEventListener('change', async () => {
+      try {
+        await api('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({ reviewScriptFirst: quickRev.checked })
+        });
+        showToast(quickRev.checked ? 'Đã bật: Duyệt kịch bản trước khi vẽ ảnh & render GPU' : 'Đã tắt duyệt kịch bản (chạy tự động 1 mạch)');
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+
   checkHealth();
   api('/api/settings').then((s) => {
     if (quickQ && s?.motionQuality) quickQ.value = s.motionQuality;
+    if (quickRev) quickRev.checked = Boolean(s?.reviewScriptFirst);
   }).catch(() => {});
   loadProjects();
 }

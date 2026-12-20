@@ -8,6 +8,8 @@ import {
   ROOT_DIR,
   STORAGE_DIR,
   CACHE_DIR,
+  BGM_DIR,
+  SFX_DIR,
   listProjects,
   getProject,
   saveProject,
@@ -59,6 +61,8 @@ const MIME_TYPES = {
   '.webp': 'image/webp',
   '.svg': 'image/svg+xml',
   '.mp4': 'video/mp4',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
   '.srt': 'text/plain; charset=utf-8',
   '.ass': 'text/plain; charset=utf-8'
 };
@@ -215,7 +219,8 @@ function enrichProject(p) {
     shots: (p.shots || []).map((s) => ({
       ...s,
       imageUrl: s.imagePath ? `/media/${p.id}/${s.imagePath}?v=${ver}` : null,
-      clipUrl: s.clipPath ? `/media/${p.id}/${s.clipPath}?v=${ver}` : null
+      clipUrl: s.clipPath ? `/media/${p.id}/${s.clipPath}?v=${ver}` : null,
+      voiceUrl: s.voicePath ? `/media/${p.id}/${s.voicePath}?v=${ver}` : null
     }))
   };
 }
@@ -271,6 +276,43 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, await checkMotionServerHealth(target));
     }
 
+    // Audio assets (BGM / SFX) management
+    if (pathname === '/api/assets/audio' && method === 'GET') {
+      const listAudio = (dir) => {
+        try {
+          return fs.readdirSync(dir).filter((f) => /\.(mp3|wav|m4a|ogg)$/i.test(f)).sort();
+        } catch { return []; }
+      };
+      return sendJson(res, 200, { bgm: listAudio(BGM_DIR), sfx: listAudio(SFX_DIR) });
+    }
+    if (pathname === '/api/assets/audio' && method === 'POST') {
+      const kind = urlObj.searchParams.get('kind') === 'sfx' ? 'sfx' : 'bgm';
+      const allowedNames = kind === 'sfx'
+        ? ['boom', 'hit', 'whoosh']
+        : ['drama', 'action', 'horror', 'romance', 'default'];
+      const slot = String(urlObj.searchParams.get('name') || '').toLowerCase();
+      if (!allowedNames.includes(slot)) {
+        return sendJson(res, 400, { error: `Tên slot âm thanh không hợp lệ (${allowedNames.join(', ')}).` });
+      }
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      const ext = ct.includes('wav') ? '.wav' : ct.includes('ogg') ? '.ogg' : ct.includes('mp4') || ct.includes('m4a') ? '.m4a' : '.mp3';
+      const rawBuf = await readRawBuffer(req, 15 * 1024 * 1024);
+      if (!rawBuf || rawBuf.length < 256) {
+        return sendJson(res, 400, { error: 'File âm thanh không hợp lệ hoặc bị rỗng.' });
+      }
+      const targetDir = kind === 'sfx' ? SFX_DIR : BGM_DIR;
+      fs.mkdirSync(targetDir, { recursive: true });
+      for (const oldExt of ['.mp3', '.wav', '.m4a', '.ogg']) {
+        const oldFp = path.join(targetDir, `${slot}${oldExt}`);
+        if (fs.existsSync(oldFp)) {
+          try { fs.unlinkSync(oldFp); } catch { /* ignore */ }
+        }
+      }
+      const savedName = `${slot}${ext}`;
+      fs.writeFileSync(path.join(targetDir, savedName), rawBuf);
+      return sendJson(res, 200, { ok: true, kind, file: savedName });
+    }
+
     // Projects CRUD
     if (pathname === '/api/projects' && method === 'GET') {
       return sendJson(res, 200, { projects: listProjects().map(enrichProject) });
@@ -280,7 +322,7 @@ const server = http.createServer(async (req, res) => {
       const idea = String(body.idea || '').trim();
       if (!idea) return sendJson(res, 400, { error: 'Vui lòng nhập ý tưởng phim.' });
       const settings = getSettings();
-      const duration = [15, 20, 30].includes(Number(body.duration))
+      const duration = [15, 20, 30, 45, 60].includes(Number(body.duration))
         ? Number(body.duration)
         : settings.defaultDuration;
       const style = ['drama', 'action', 'horror', 'romance'].includes(body.style)
@@ -353,6 +395,18 @@ const server = http.createServer(async (req, res) => {
           : (subChanged && p.dialogueLang !== 'en' ? nextSub : s.dialogueText);
         const dlgChanged = nextDlg !== s.dialogueText;
         const visualChanged = nextMotion !== s.motionEffect || nextDuration !== s.durationSec;
+        const nextEmotion = ['angry', 'cold', 'calm', 'shocked', 'smug', 'sad'].includes(body.emotion)
+          ? body.emotion
+          : s.emotion;
+        const nextPos = ['left', 'right', 'center', 'auto'].includes(body.speakerPosition)
+          ? body.speakerPosition
+          : (s.speakerPosition || 'auto');
+        const nextBeat = typeof body.narrativeBeat === 'string' ? body.narrativeBeat.trim() : s.narrativeBeat;
+        const rawG = Number(body.motionGuidance);
+        const nextGuidance = body.motionGuidance === '' || body.motionGuidance === null
+          ? null
+          : (Number.isFinite(rawG) && rawG >= 3.0 && rawG <= 6.0 ? Number(rawG.toFixed(1)) : (s.motionGuidance ?? null));
+        const emoChanged = nextEmotion !== s.emotion;
         return {
           ...s,
           subtitleText: nextSub,
@@ -360,9 +414,13 @@ const server = http.createServer(async (req, res) => {
           cameraType: typeof body.cameraType === 'string' ? body.cameraType.trim() : s.cameraType,
           motionEffect: nextMotion,
           sfx: ['boom', 'whoosh', 'hit'].includes(body.sfx) ? body.sfx : s.sfx,
+          emotion: nextEmotion,
+          speakerPosition: nextPos,
+          narrativeBeat: nextBeat,
+          motionGuidance: nextGuidance,
           durationSec: nextDuration,
           needsRerender: Boolean(s.needsRerender || visualChanged),
-          needsVoiceRerender: Boolean(s.needsVoiceRerender || dlgChanged)
+          needsVoiceRerender: Boolean(s.needsVoiceRerender || dlgChanged || emoChanged)
         };
       });
       return sendJson(res, 200, enrichProject(saveProject({ ...p, shots })));
@@ -422,6 +480,53 @@ const server = http.createServer(async (req, res) => {
       if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
       startRerollShot(id, shotId);
       return sendJson(res, 202, enrichProject(getProject(id)));
+    }
+
+    // Create sequel episode keeping the exact cast & portraits (0 portrait image tokens)
+    const sequelMatch = pathname.match(/^\/api\/projects\/([^/]+)\/sequel$/);
+    if (sequelMatch && method === 'POST') {
+      const prevId = sequelMatch[1];
+      const prev = getProject(prevId);
+      if (!prev) return sendJson(res, 404, { error: 'Không tìm thấy phim gốc.' });
+      const body = await readBody(req);
+      const nextId = crypto.randomUUID();
+      const prevDir = path.join(STORAGE_DIR, prevId);
+      const nextDir = path.join(STORAGE_DIR, nextId);
+      fs.mkdirSync(nextDir, { recursive: true });
+
+      const lockedChars = (prev.characters || []).map((c) => {
+        let avatarPath = null;
+        if (c.avatarPath && fs.existsSync(path.join(prevDir, c.avatarPath))) {
+          fs.copyFileSync(path.join(prevDir, c.avatarPath), path.join(nextDir, c.avatarPath));
+          avatarPath = c.avatarPath;
+        }
+        return { ...c, avatarPath };
+      });
+      const epNum = Number(prev.episodeNumber || 1) + 1;
+      const customIdea = String(body.idea || '').trim();
+      const idea = customIdea || `Tiếp nối trực tiếp sau kết thúc của tập ${epNum - 1} ("${prev.title}"): ${prev.logline || prev.idea}`;
+      const project = saveProject({
+        id: nextId,
+        title: `${prev.title.replace(/\s*\(Tập \d+\)$/i, '')} (Tập ${epNum})`,
+        idea,
+        episodeNumber: epNum,
+        parentProjectId: prevId,
+        previousLogline: prev.logline || prev.idea || '',
+        lockedCharacters: lockedChars,
+        style: prev.style || 'drama',
+        duration: [15, 20, 30, 45, 60].includes(Number(body.duration)) ? Number(body.duration) : (prev.duration || 20),
+        dialogueLang: prev.dialogueLang || 'vi',
+        mode: prev.mode || getSettings().mode || 'api',
+        status: 'queued',
+        error: null,
+        characters: lockedChars,
+        shots: [],
+        outputVideo: null,
+        outputSrt: null,
+        progress: { step: 1, label: `Đang viết kịch bản Tập ${epNum}...`, detail: 'Giữ nguyên dàn nhân vật tập trước', percent: 5 }
+      });
+      startAutoPilot(project.id);
+      return sendJson(res, 202, enrichProject(project));
     }
 
     // Resume project from where it stopped (keeps already generated script, portraits, voice, and images)

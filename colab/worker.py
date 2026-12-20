@@ -7,10 +7,12 @@ import gc
 import json
 import os
 import re
+import shutil
 import subprocess
 import tempfile
 import threading
 import time
+import uuid
 import zipfile
 import base64
 from typing import Optional
@@ -47,11 +49,13 @@ VRAM_GB = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3) if torc
 print(f'🚀 GPU: {GPU_NAME} ({VRAM_GB:.1f} GB VRAM) | Model: {MODEL_ID}')
 
 i2v_pipe = None
+ACTIVE_ACCELERATORS = []
 
 
 def get_i2v_pipe():
-    global i2v_pipe
+    global i2v_pipe, ACTIVE_ACCELERATORS
     if i2v_pipe is None:
+        ACTIVE_ACCELERATORS = ['tf32', 'flash_sdpa']
         print(f'⏳ Đang tải {MODEL_ID} (chỉ tải 1 lần trong phiên này)...')
         image_encoder = CLIPVisionModel.from_pretrained(
             MODEL_ID, subfolder='image_encoder', torch_dtype=torch.float32
@@ -71,15 +75,78 @@ def get_i2v_pipe():
             i2v_pipe.to('cuda')
         else:
             i2v_pipe.enable_model_cpu_offload()
-        # Tăng tốc suy luận Wan2.1 nếu phiên bản diffusers hỗ trợ FirstBlockCache (1.4x-1.8x)
+        # 1. Thử bật SageAttention nếu có wheel tương thích trên Colab (tăng tốc attention ~1.5x)
+        try:
+            import torch.nn.functional as F
+            from sageattention import sageattn
+            if not getattr(F.scaled_dot_product_attention, '__drama_sage__', False):
+                _orig_sdpa = F.scaled_dot_product_attention
+                def _sage_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kw):
+                    if attn_mask is None and dropout_p == 0.0 and q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
+                        try:
+                            return sageattn(q, k, v, is_causal=is_causal)
+                        except Exception:
+                            pass
+                    return _orig_sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, **kw)
+                _sage_sdpa.__drama_sage__ = True
+                F.scaled_dot_product_attention = _sage_sdpa
+                ACTIVE_ACCELERATORS.append('sageattention')
+                print('⚡ Đã bật SageAttention cho Wan2.1!')
+        except Exception:
+            pass
+        # 2. Bật FirstBlockCache (tương đương TeaCache trong diffusers >=0.33, tăng tốc 1.5x-1.8x giữ nguyên độ nét)
         try:
             from diffusers.hooks import apply_first_block_cache, FirstBlockCacheConfig
             apply_first_block_cache(i2v_pipe.transformer, FirstBlockCacheConfig(threshold=0.08))
-            print('⚡ Đã bật FirstBlockCache cho Wan2.1 (tăng tốc ~1.5x)!')
+            ACTIVE_ACCELERATORS.append('first_block_cache')
+            print('⚡ Đã bật FirstBlockCache cho Wan2.1 (tăng tốc ~1.6x)!')
         except Exception:
-            pass
-        print('✅ Đã nạp Wan2.1-I2V-14B (UniPC flow_shift=5.0 + Flash SDPA) sẵn sàng!')
+            try:
+                from diffusers.hooks import apply_pyramid_attention_broadcast, PyramidAttentionBroadcastConfig
+                apply_pyramid_attention_broadcast(i2v_pipe.transformer, PyramidAttentionBroadcastConfig(spatial_attention_block_skip_range=2))
+                ACTIVE_ACCELERATORS.append('pab_cache')
+                print('⚡ Đã bật PyramidAttentionBroadcast cho Wan2.1!')
+            except Exception:
+                pass
+        print(f'✅ Đã nạp Wan2.1-I2V-14B (UniPC flow_shift=5.0 | {", ".join(ACTIVE_ACCELERATORS)}) sẵn sàng!')
     return i2v_pipe
+
+
+def _interpolate_to_30fps(raw_16fps: str, out_mp4: str, style: str = 'drama'):
+    """Nội suy mượt từ 16fps lên 30fps: ưu tiên RIFE GPU / optical-flow MCI cho action để triệt tiêu bóng ma."""
+    is_action = (str(style or '').lower() == 'action')
+    rife_bin = '/content/rife-ncnn-vulkan/rife-ncnn-vulkan'
+    if is_action and os.path.exists(rife_bin):
+        try:
+            with tempfile.TemporaryDirectory(prefix='rife_') as rtmp:
+                in_dir = os.path.join(rtmp, 'in')
+                out_dir = os.path.join(rtmp, 'out')
+                os.makedirs(in_dir, exist_ok=True)
+                os.makedirs(out_dir, exist_ok=True)
+                subprocess.run(['ffmpeg', '-y', '-i', raw_16fps, os.path.join(in_dir, 'f_%06d.png')], capture_output=True, check=True, timeout=60)
+                subprocess.run([rife_bin, '-i', in_dir, '-o', out_dir, '-m', 'rife-v4.6'], capture_output=True, check=True, timeout=90)
+                subprocess.run(
+                    ['ffmpeg', '-y', '-framerate', '32', '-i', os.path.join(out_dir, 'f_%06d.png'),
+                     '-vf', 'fps=30', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', out_mp4],
+                    capture_output=True, check=True, timeout=60
+                )
+                print('   [RIFE GPU] Nội suy hành động 30fps siêu mượt không bóng ma!')
+                return
+        except Exception as e:
+            print('⚠️ RIFE GPU bỏ qua, chuyển sang FFmpeg optical-flow:', e)
+
+    # Với hành động không có RIFE binary: dùng optical-flow MCI (mi_mode=mci:mc_mode=aobmc) sắc nét không bị bóng ma;
+    # Với drama nhẹ: dùng framerate blend siêu nhẹ (<1s).
+    vf = (
+        'minterpolate=fps=30:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1'
+        if is_action
+        else 'framerate=fps=30:interp_start=0:interp_end=255:scene=100'
+    )
+    subprocess.run(
+        ['ffmpeg', '-y', '-i', raw_16fps, '-vf', vf,
+         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', out_mp4],
+        capture_output=True, check=True, timeout=120
+    )
 
 
 def _probe_dur(path: str) -> float:
@@ -134,6 +201,7 @@ def run_i2v(
     quality: str = 'balanced',
     steps: Optional[int] = None,
     num_frames: Optional[int] = None,
+    guidance_override: Optional[float] = None,
 ):
     pipe = get_i2v_pipe()
     img = Image.open(img_path).convert('RGB')
@@ -147,9 +215,14 @@ def run_i2v(
     fps = 16
     nf, st = _resolve_i2v_params(duration_sec, quality=quality, steps=steps, num_frames=num_frames)
     is_action = (style == 'action') or (mode == 'i2v')
-    guidance = 5.5 if is_action else 4.6
+    # Wan2.1-I2V-14B + UniPC flow_shift=5.0 giữ khuôn mặt ổn định nhất ở CFG 4.2-4.8 (cho phép người dùng kéo riêng từng cảnh 3.0-6.0)
+    if guidance_override is not None and 3.0 <= float(guidance_override) <= 6.0:
+        guidance = round(float(guidance_override), 2)
+    else:
+        guidance = 4.8 if is_action else 4.2
     neg = (
         'static image, frozen, still frame, stiff mannequin, dead eyes, blurry face, distorted face, '
+        'melting face, distorted mouth, grotesque expression, sudden lunge toward camera, motion blur distortion, '
         'warped eyes, deformed hands, extra limbs, low quality, flickering, watermark, text, subtitles'
     )
     t_i2v = time.time()
@@ -167,14 +240,9 @@ def run_i2v(
             guidance_scale=guidance,
         ).frames[0]
     export_to_video(frames, raw_16fps, fps=fps)
-    print(f'   [Wan2.1] Xong I2V trong {time.time() - t_i2v:.1f}s -> nội suy 30fps...')
-    # Nội suy mượt từ 16fps lên 30fps (motion-blended framerate) để chuyển động hành động & chớp mắt không bị giật
+    print(f'   [Wan2.1] Xong I2V trong {time.time() - t_i2v:.1f}s -> nội suy 30fps ({style})...')
     try:
-        subprocess.run(
-            ['ffmpeg', '-y', '-i', raw_16fps, '-vf', 'framerate=fps=30:interp_start=0:interp_end=255:scene=100',
-             '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p', out_mp4],
-            capture_output=True, check=True, timeout=60
-        )
+        _interpolate_to_30fps(raw_16fps, out_mp4, style=style)
         os.remove(raw_16fps)
     except Exception:
         os.replace(raw_16fps, out_mp4)
@@ -183,22 +251,142 @@ def run_i2v(
 
 
 def _analyze_faces(img_path: str):
-    """Đếm số khuôn mặt rõ trong ảnh để tránh Wav2Lip nhép nhầm người hoặc mờ mặt ở cảnh xa."""
+    """Phát hiện toàn bộ khuôn mặt kèm tọa độ (x, y, w, h) để chọn đúng mặt người đang nói ở cảnh 1-3 người."""
     try:
         img = cv2.imread(img_path)
         if img is None:
-            return {'count': 0, 'max_ratio': 0.0}
+            return {'count': 0, 'max_ratio': 0.0, 'img_w': 0, 'img_h': 0, 'faces': []}
         h, w = img.shape[:2]
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
         cascade_path = os.path.join(cv2.data.haarcascades, 'haarcascade_frontalface_default.xml')
         detector = cv2.CascadeClassifier(cascade_path)
-        faces = detector.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(int(w * 0.08), int(w * 0.08)))
-        if len(faces) == 0:
-            return {'count': 0, 'max_ratio': 0.0}
-        max_ratio = max(fw / float(w) for (_, _, fw, _) in faces)
-        return {'count': int(len(faces)), 'max_ratio': round(max_ratio, 3)}
+        raw_faces = detector.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(int(w * 0.08), int(w * 0.08)))
+        if len(raw_faces) == 0:
+            return {'count': 0, 'max_ratio': 0.0, 'img_w': w, 'img_h': h, 'faces': []}
+        faces = []
+        for (fx, fy, fw, fh) in raw_faces:
+            faces.append({
+                'x': int(fx), 'y': int(fy), 'w': int(fw), 'h': int(fh),
+                'cx': (fx + fw / 2.0) / float(w),
+                'ratio': round(fw / float(w), 3),
+                'area': int(fw * fh),
+            })
+        faces.sort(key=lambda f: f['area'], reverse=True)
+        return {'count': len(faces), 'max_ratio': faces[0]['ratio'], 'img_w': w, 'img_h': h, 'faces': faces}
     except Exception:
-        return {'count': 1, 'max_ratio': 0.2}
+        return {'count': 0, 'max_ratio': 0.0, 'img_w': 0, 'img_h': 0, 'faces': []}
+
+
+def _pick_speaker_face(face_info: dict, speaker_position: str = 'auto'):
+    """Chọn khuôn mặt người đang nói: theo gợi ý left/right/center hoặc mặt lớn nhất/rõ nhất."""
+    faces = face_info.get('faces') or []
+    if not faces:
+        return None
+    pos = str(speaker_position or 'auto').lower()
+    if pos == 'left':
+        cand = sorted(faces, key=lambda f: f['cx'])[0]
+        return cand if cand['ratio'] >= 0.10 else faces[0]
+    if pos == 'right':
+        cand = sorted(faces, key=lambda f: f['cx'], reverse=True)[0]
+        return cand if cand['ratio'] >= 0.10 else faces[0]
+    if pos == 'center':
+        cand = sorted(faces, key=lambda f: abs(f['cx'] - 0.5))[0]
+        return cand if cand['ratio'] >= 0.10 else faces[0]
+    return faces[0]
+
+
+def _probe_video_size(path: str):
+    r = subprocess.run(
+        ['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=width,height', '-of', 'csv=s=x:p=0', path],
+        capture_output=True, text=True
+    )
+    try:
+        w, h = (r.stdout or '').strip().split('x')
+        return int(w), int(h)
+    except Exception:
+        return 0, 0
+
+
+def run_targeted_lipsync(video_mp4: str, audio_path: str, face_info: dict, out_mp4: str, speaker_position: str = 'auto'):
+    """Cắt riêng vùng mặt người đang nói ở cảnh 2-3 người -> chạy Lip-Sync -> ghép mượt lại video gốc."""
+    target = _pick_speaker_face(face_info, speaker_position)
+    if not target or target['ratio'] < 0.11:
+        raise RuntimeError('Không tìm thấy khuôn mặt người nói đủ rõ để crop.')
+    vid_w, vid_h = _probe_video_size(video_mp4)
+    img_w = face_info.get('img_w') or vid_w
+    img_h = face_info.get('img_h') or vid_h
+    if vid_w < 64 or vid_h < 64 or img_w <= 0 or img_h <= 0:
+        raise RuntimeError('Không đọc được kích thước video cho targeted lip-sync.')
+
+    sx = vid_w / float(img_w)
+    sy = vid_h / float(img_h)
+    fx, fy, fw, fh = target['x'] * sx, target['y'] * sy, target['w'] * sx, target['h'] * sy
+
+    # Mở rộng vùng crop vừa đủ quanh đầu/vai người nói (không dính tâm mặt người khác)
+    pad_x = fw * 0.55
+    pad_top = fh * 0.45
+    pad_bot = fh * 0.70
+    x1 = max(0, int(fx - pad_x))
+    y1 = max(0, int(fy - pad_top))
+    x2 = min(vid_w, int(fx + fw + pad_x))
+    y2 = min(vid_h, int(fy + fh + pad_bot))
+
+    # Nếu có mặt khác gần đó, thu hẹp cạnh crop để không lấn sang mặt người nghe
+    for other in face_info.get('faces', []):
+        if other is target:
+            continue
+        ocx = (other['x'] + other['w'] / 2.0) * sx
+        ocy = (other['y'] + other['h'] / 2.0) * sy
+        if y1 <= ocy <= y2:
+            if ocx < fx and x1 < ocx + other['w'] * sx * 0.15:
+                x1 = min(int(fx - fw * 0.15), int(ocx + other['w'] * sx * 0.25))
+            elif ocx > fx + fw and x2 > ocx - other['w'] * sx * 0.15:
+                x2 = max(int(fx + fw * 1.15), int(ocx - other['w'] * sx * 0.25))
+
+    x1 = max(0, x1 - (x1 % 2))
+    y1 = max(0, y1 - (y1 % 2))
+    cw = max(96, (x2 - x1) - ((x2 - x1) % 2))
+    ch = max(96, (y2 - y1) - ((y2 - y1) % 2))
+    if x1 + cw > vid_w:
+        cw = (vid_w - x1) - ((vid_w - x1) % 2)
+    if y1 + ch > vid_h:
+        ch = (vid_h - y1) - ((vid_h - y1) % 2)
+
+    base = out_mp4.rsplit('.', 1)[0]
+    roi_in = base + '_roi_in.mp4'
+    roi_lip = base + '_roi_lip.mp4'
+    mask_png = base + '_feather_mask.png'
+    subprocess.run(
+        ['ffmpeg', '-y', '-i', video_mp4, '-vf', f'crop={cw}:{ch}:{x1}:{y1}',
+         '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-an', roi_in],
+        capture_output=True, check=True, timeout=60
+    )
+    engine = run_lipsync(roi_in, audio_path, roi_lip)
+
+    # Tạo mặt nạ viền mờ (feather 14px) bằng numpy + GaussianBlur để xóa hoàn toàn vết ghép khung hình
+    border = max(8, min(16, min(cw, ch) // 10))
+    mask = np.zeros((ch, cw), dtype=np.uint8)
+    mask[border:ch - border, border:cw - border] = 255
+    k = (border // 2) * 2 + 1
+    mask = cv2.GaussianBlur(mask, (k, k), 0)
+    cv2.imwrite(mask_png, mask)
+
+    # Ghép vùng miệng đã nhép với viền mờ alpha lên khung hình gốc Wan2.1
+    subprocess.run(
+        ['ffmpeg', '-y', '-i', video_mp4, '-i', roi_lip, '-loop', '1', '-i', mask_png,
+         '-filter_complex',
+         f'[1:v]scale={cw}:{ch},format=rgba[lip];[2:v]scale={cw}:{ch},format=gray[m];[lip][m]alphamerge[lip_a];[0:v][lip_a]overlay={x1}:{y1}:shortest=1[vout]',
+         '-map', '[vout]', '-map', '1:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18',
+         '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', out_mp4],
+        capture_output=True, check=True, timeout=90
+    )
+    for tmp_f in (roi_in, roi_lip, mask_png):
+        try:
+            if os.path.exists(tmp_f):
+                os.remove(tmp_f)
+        except Exception:
+            pass
+    return f'{engine}-crop-feather'
 
 
 def _find_musetalk_python() -> Optional[str]:
@@ -238,7 +426,7 @@ if [ ! -d "$HOME/miniconda" ]; then
 fi
 export PATH="$HOME/miniconda/bin:$PATH"
 if [ ! -d "$HOME/miniconda/envs/musetalk" ]; then
-  conda create -n musetalk python=3.10 -y -q
+  conda create -n musetalk python=3.10 --override-channels -c conda-forge -y -q
 fi
 MT_PY="$HOME/miniconda/envs/musetalk/bin/python"
 MT_PIP="$HOME/miniconda/envs/musetalk/bin/pip"
@@ -260,9 +448,15 @@ if [ ! -f "/content/MuseTalk/models/musetalkV15/unet.pth" ]; then
   bash download_weights.sh || true
 fi
 '''
-    r = subprocess.run(['bash', '-c', script])
+    r = subprocess.run(['bash', '-c', script], capture_output=True, text=True)
     ok = r.returncode == 0 and _has_musetalk()
-    print('✅ MuseTalk v1.5 sẵn sàng (nhép miệng nét căng)!' if ok else '⚠️ Chưa cài xong MuseTalk -> tự dùng Wav2Lip thay thế.')
+    if ok:
+        print('✅ MuseTalk v1.5 sẵn sàng (nhép miệng nét căng)!')
+    else:
+        tail = ((r.stderr or '') + '\n' + (r.stdout or '')).strip()[-600:]
+        print(f'⚠️ Chưa cài xong MuseTalk (code={r.returncode}) -> tự dùng Wav2Lip thay thế.')
+        if tail:
+            print('   [MuseTalk log]:', tail)
     return ok
 
 
@@ -288,6 +482,96 @@ def _prepare_sync_inputs(face_path: str, audio_path: str):
     return sync_face, wav_path
 
 
+_MUSETALK_DAEMON_PROC = None
+MUSETALK_DAEMON_PORT = 7861
+
+
+def _ensure_musetalk_daemon() -> bool:
+    """Giữ sẵn tiến trình Python MuseTalk nội bộ trên 127.0.0.1:7861 (trên A100-80GB) để tránh khởi tạo lại PyTorch mỗi cảnh."""
+    global _MUSETALK_DAEMON_PROC
+    if VRAM_GB < 45 or not _has_musetalk():
+        return False
+    import urllib.request
+    try:
+        with urllib.request.urlopen(f'http://127.0.0.1:{MUSETALK_DAEMON_PORT}/health', timeout=1.5) as r:
+            if r.status == 200:
+                return True
+    except Exception:
+        pass
+
+    py = _find_musetalk_python()
+    repo = '/content/MuseTalk'
+    daemon_py = os.path.join(repo, '_drama_mt_daemon.py')
+    daemon_code = f'''
+import http.server, json, os, sys, tempfile, traceback, torch
+from types import SimpleNamespace
+sys.path.insert(0, "{repo}")
+os.chdir("{repo}")
+import scripts.inference as mt_inf
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def do_GET(self):
+        if self.path == "/health":
+            self.send_response(200); self.end_headers(); self.wfile.write(b"ok")
+        else:
+            self.send_response(404); self.end_headers()
+    def do_POST(self):
+        if self.path != "/infer":
+            self.send_response(404); self.end_headers(); return
+        try:
+            n = int(self.headers.get("Content-Length", "0"))
+            body = json.loads(self.rfile.read(n).decode("utf-8"))
+            args = SimpleNamespace(
+                inference_config=body["cfg_yaml"],
+                result_dir=body["res_dir"],
+                unet_model_path=body["unet_path"],
+                unet_config=body["unet_cfg"],
+                version=body.get("version", "v15"),
+                use_float16=True,
+                bbox_shift=0,
+                fps=25,
+                gpu_id=0,
+                vae_type="sd-vae",
+                batch_size=8,
+                output_vid_name=None,
+                use_saved_coord=False,
+                saved_coord=False,
+                extra_margin=10,
+                parsing_mode="jaw",
+                left_cheek_width=90,
+                right_cheek_width=90,
+                audio_padding_length_left=2,
+                audio_padding_length_right=2,
+                whisper_dir="./models/whisper",
+                ffmpeg_path="/usr/bin",
+            )
+            mt_inf.main(args)
+            torch.cuda.empty_cache()
+            self.send_response(200); self.end_headers(); self.wfile.write(b'{{"ok":true}}')
+        except Exception as e:
+            err = traceback.format_exc()[-500:]
+            self.send_response(500); self.end_headers(); self.wfile.write(json.dumps({{"error": err}}).encode("utf-8"))
+
+http.server.HTTPServer(("127.0.0.1", {MUSETALK_DAEMON_PORT}), Handler).serve_forever()
+'''
+    with open(daemon_py, 'w', encoding='utf-8') as f:
+        f.write(daemon_code)
+    _MUSETALK_DAEMON_PROC = subprocess.Popen(
+        [py, daemon_py], cwd=repo, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    for _ in range(25):
+        time.sleep(0.4)
+        try:
+            with urllib.request.urlopen(f'http://127.0.0.1:{MUSETALK_DAEMON_PORT}/health', timeout=1.0) as r:
+                if r.status == 200:
+                    print('⚡ MuseTalk Warm Daemon sẵn sàng trên 127.0.0.1:7861!')
+                    return True
+        except Exception:
+            pass
+    return False
+
+
 def run_musetalk(sync_face: str, wav_path: str, out_mp4: str):
     py = _find_musetalk_python()
     repo = '/content/MuseTalk'
@@ -308,18 +592,41 @@ def run_musetalk(sync_face: str, wav_path: str, out_mp4: str):
                 f'  audio_path: "{wav_path}"\n'
                 f'  bbox_shift: 0\n'
             )
-        cmd = [
-            py, '-m', 'scripts.inference',
-            '--inference_config', cfg_yaml,
-            '--result_dir', res_dir,
-            '--use_float16',
-        ]
-        if use_v15:
-            cmd += ['--unet_model_path', unet_v15, '--unet_config', cfg_v15, '--version', 'v15']
         t_mt = time.time()
-        r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=240)
-        if r.returncode != 0:
-            raise RuntimeError(f'MuseTalk lỗi: {(r.stderr or r.stdout)[-350:]}')
+        ran_via_daemon = False
+        if use_v15 and _ensure_musetalk_daemon():
+            try:
+                import urllib.request
+                req_d = urllib.request.Request(
+                    f'http://127.0.0.1:{MUSETALK_DAEMON_PORT}/infer',
+                    data=json.dumps({
+                        'cfg_yaml': cfg_yaml,
+                        'res_dir': res_dir,
+                        'unet_path': unet_v15,
+                        'unet_cfg': cfg_v15,
+                        'version': 'v15'
+                    }).encode('utf-8'),
+                    headers={'Content-Type': 'application/json'}
+                )
+                with urllib.request.urlopen(req_d, timeout=180) as resp_d:
+                    if resp_d.status == 200:
+                        ran_via_daemon = True
+            except Exception:
+                ran_via_daemon = False
+
+        if not ran_via_daemon:
+            cmd = [
+                py, '-m', 'scripts.inference',
+                '--inference_config', cfg_yaml,
+                '--result_dir', res_dir,
+                '--use_float16',
+            ]
+            if use_v15:
+                cmd += ['--unet_model_path', unet_v15, '--unet_config', cfg_v15, '--version', 'v15']
+            r = subprocess.run(cmd, cwd=repo, capture_output=True, text=True, timeout=240)
+            if r.returncode != 0:
+                raise RuntimeError(f'MuseTalk lỗi: {(r.stderr or r.stdout)[-350:]}')
+
         found_mp4 = []
         for root, _, files in os.walk(res_dir):
             for fn in files:
@@ -335,7 +642,8 @@ def run_musetalk(sync_face: str, wav_path: str, out_mp4: str):
              '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-b:a', '128k', out_mp4],
             capture_output=True, check=True, timeout=60
         )
-        print(f'   [MuseTalk {"v1.5" if use_v15 else "v1.0"}] Nhép miệng sắc nét xong trong {time.time() - t_mt:.1f}s!')
+        mode_tag = 'daemon' if ran_via_daemon else 'cli'
+        print(f'   [MuseTalk {"v1.5" if use_v15 else "v1.0"} · {mode_tag}] Nhép miệng sắc nét xong trong {time.time() - t_mt:.1f}s!')
 
 
 def run_wav2lip(sync_face: str, wav_path: str, out_mp4: str):
@@ -381,6 +689,21 @@ def run_lipsync(face_path: str, audio_path: str, out_mp4: str):
 
 app = FastAPI()
 lock = threading.Lock()
+JOBS = {}
+JOBS_LOCK = threading.Lock()
+
+
+def _cleanup_old_jobs(max_age_sec: int = 900):
+    now = time.time()
+    stale = []
+    with JOBS_LOCK:
+        for jid, info in list(JOBS.items()):
+            if info.get('status') in ('done', 'error') and (now - info.get('updatedAt', now)) > max_age_sec:
+                stale.append((jid, info.get('tmpDir')))
+                JOBS.pop(jid, None)
+    for _, d in stale:
+        if d and os.path.exists(d):
+            shutil.rmtree(d, ignore_errors=True)
 
 
 class TtsReq(BaseModel):
@@ -396,7 +719,9 @@ class AnimateReq(BaseModel):
     quality: str = 'balanced'
     steps: Optional[int] = None
     numFrames: Optional[int] = None
+    guidance: Optional[float] = None
     speakerCount: int = 1
+    speakerPosition: str = 'auto'
     prompt: str = ''
     motionEffect: str = 'zoom_in'
     durationSec: float = 5.0
@@ -414,8 +739,9 @@ def health():
         'vramGb': round(VRAM_GB, 1),
         'model': MODEL_ID,
         'lipsyncEngine': lip_engine,
+        'accelerators': ACTIVE_ACCELERATORS,
         'presets': list(QUALITY_PRESETS.keys()),
-        'capabilities': ['i2v', lip_engine, 'both', 'edge-neural-tts']
+        'capabilities': ['i2v', lip_engine, 'both', 'edge-neural-tts', 'async-jobs', 'targeted-lipsync']
     }
 
 
@@ -434,58 +760,170 @@ async def tts_endpoint(req: TtsReq):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _render_animate_to_file(req: AnimateReq, tmp: str, on_stage=None) -> str:
+    img_path = os.path.join(tmp, 'in.png')
+    with open(img_path, 'wb') as f:
+        f.write(base64.b64decode(req.imageBase64))
+    audio_path = None
+    if req.audioBase64:
+        audio_path = os.path.join(tmp, 'voice.mp3')
+        with open(audio_path, 'wb') as f:
+            f.write(base64.b64decode(req.audioBase64))
+
+    i2v_mp4 = os.path.join(tmp, 'i2v.mp4')
+    lip_mp4 = os.path.join(tmp, 'lip.mp4')
+    mode = req.mode if req.mode in ('i2v', 'lipsync', 'both') else 'both'
+    t0 = time.time()
+    print(f'🎬 Bắt đầu render cảnh ({mode}, quality={req.quality}) | prompt: {req.prompt[:90]}...')
+    if on_stage:
+        on_stage('i2v')
+    if mode == 'i2v' or (mode == 'lipsync' and not audio_path):
+        run_i2v(
+            img_path, req.prompt, req.durationSec, i2v_mp4,
+            mode=mode, style=req.style, quality=req.quality,
+            steps=req.steps, num_frames=req.numFrames,
+            guidance_override=req.guidance
+        )
+        final_mp4 = i2v_mp4
+    elif mode == 'lipsync':
+        if on_stage:
+            on_stage('lipsync')
+        run_lipsync(img_path, audio_path, lip_mp4)
+        final_mp4 = lip_mp4
+    else:
+        run_i2v(
+            img_path, req.prompt, req.durationSec, i2v_mp4,
+            mode=mode, style=req.style, quality=req.quality,
+            steps=req.steps, num_frames=req.numFrames,
+            guidance_override=req.guidance
+        )
+        if audio_path:
+            face_info = _analyze_faces(img_path)
+            if face_info['count'] == 1 and face_info['max_ratio'] >= 0.12 and req.speakerCount <= 1:
+                try:
+                    if on_stage:
+                        on_stage('lipsync')
+                    engine_used = run_lipsync(i2v_mp4, audio_path, lip_mp4)
+                    print(f'   [LipSync] Dùng {engine_used} (1 người) thành công!')
+                    final_mp4 = lip_mp4
+                except Exception as e:
+                    print('⚠️ LipSync bỏ qua, giữ video Wan2.1 I2V:', e)
+                    final_mp4 = i2v_mp4
+            elif face_info['count'] >= 1 and face_info['max_ratio'] >= 0.11:
+                # Cảnh 2-3 người: tự cắt riêng khuôn mặt người đang nói để Lip-Sync không nhép nhầm người nghe!
+                try:
+                    if on_stage:
+                        on_stage('lipsync-crop')
+                    engine_used = run_targeted_lipsync(
+                        i2v_mp4, audio_path, face_info, lip_mp4, speaker_position=req.speakerPosition
+                    )
+                    print(f'   [LipSync] Dùng {engine_used} (tách mặt người nói, pos={req.speakerPosition}) thành công!')
+                    final_mp4 = lip_mp4
+                except Exception as e:
+                    print('⚠️ Targeted LipSync bỏ qua, giữ video Wan2.1 I2V:', e)
+                    final_mp4 = i2v_mp4
+            else:
+                print(f"ℹ️ Bỏ qua LipSync (faces={face_info['count']}, ratio={face_info['max_ratio']}) -> giữ nguyên video Wan2.1 sắc nét!")
+                final_mp4 = i2v_mp4
+        else:
+            final_mp4 = i2v_mp4
+    print(f'✅ Xong cảnh ({mode}) trong {time.time() - t0:.1f}s!')
+    return final_mp4
+
+
+def _run_async_job(job_id: str, req: AnimateReq, tmp_dir: str):
+    try:
+        with lock:
+            with JOBS_LOCK:
+                if job_id in JOBS:
+                    JOBS[job_id]['status'] = 'running'
+                    JOBS[job_id]['startedAt'] = time.time()
+                    JOBS[job_id]['updatedAt'] = time.time()
+
+            def _set_stage(st: str):
+                with JOBS_LOCK:
+                    if job_id in JOBS:
+                        JOBS[job_id]['stage'] = st
+                        JOBS[job_id]['updatedAt'] = time.time()
+
+            out_mp4 = _render_animate_to_file(req, tmp_dir, on_stage=_set_stage)
+            with JOBS_LOCK:
+                if job_id in JOBS:
+                    JOBS[job_id]['status'] = 'done'
+                    JOBS[job_id]['stage'] = 'done'
+                    JOBS[job_id]['outPath'] = out_mp4
+                    JOBS[job_id]['updatedAt'] = time.time()
+    except Exception as e:
+        print(f'❌ Lỗi async job {job_id}:', e)
+        with JOBS_LOCK:
+            if job_id in JOBS:
+                JOBS[job_id]['status'] = 'error'
+                JOBS[job_id]['error'] = str(e)
+                JOBS[job_id]['updatedAt'] = time.time()
+
+
+@app.post('/animate/submit')
+def animate_submit(req: AnimateReq):
+    _cleanup_old_jobs()
+    job_id = uuid.uuid4().hex[:12]
+    tmp_dir = tempfile.mkdtemp(prefix=f'drama_job_{job_id}_')
+    now = time.time()
+    with JOBS_LOCK:
+        JOBS[job_id] = {
+            'status': 'queued',
+            'stage': 'queued',
+            'createdAt': now,
+            'startedAt': None,
+            'updatedAt': now,
+            'tmpDir': tmp_dir,
+            'outPath': None,
+            'error': None,
+        }
+    threading.Thread(target=_run_async_job, args=(job_id, req, tmp_dir), daemon=True).start()
+    return {'ok': True, 'jobId': job_id, 'status': 'queued'}
+
+
+@app.get('/animate/status/{job_id}')
+def animate_status(job_id: str):
+    with JOBS_LOCK:
+        info = JOBS.get(job_id)
+        if not info:
+            raise HTTPException(status_code=404, detail='Không tìm thấy job.')
+        base_t = info.get('startedAt') or info.get('createdAt') or time.time()
+        return {
+            'ok': True,
+            'jobId': job_id,
+            'status': info['status'],
+            'stage': info.get('stage', info['status']),
+            'elapsedSec': round(max(0.0, time.time() - base_t), 1),
+            'error': info.get('error'),
+        }
+
+
+@app.get('/animate/result/{job_id}')
+def animate_result(job_id: str):
+    with JOBS_LOCK:
+        info = JOBS.get(job_id)
+        if not info:
+            raise HTTPException(status_code=404, detail='Không tìm thấy job.')
+        if info['status'] == 'error':
+            raise HTTPException(status_code=500, detail=info.get('error') or 'Job thất bại.')
+        if info['status'] != 'done' or not info.get('outPath') or not os.path.exists(info['outPath']):
+            raise HTTPException(status_code=409, detail='Job chưa hoàn tất.')
+        out_path = info['outPath']
+        info['updatedAt'] = time.time()
+    # Giữ file kết quả thêm tối đa 15 phút (dọn bởi _cleanup_old_jobs) để nếu Cloudflare rớt giữa chừng, client tải lại được ngay không phải render GPU lại!
+    with open(out_path, 'rb') as f:
+        data = f.read()
+    return Response(content=data, media_type='video/mp4')
+
+
 @app.post('/animate')
 def animate(req: AnimateReq):
     with lock:
         with tempfile.TemporaryDirectory() as tmp:
-            img_path = os.path.join(tmp, 'in.png')
-            with open(img_path, 'wb') as f:
-                f.write(base64.b64decode(req.imageBase64))
-            audio_path = None
-            if req.audioBase64:
-                audio_path = os.path.join(tmp, 'voice.mp3')
-                with open(audio_path, 'wb') as f:
-                    f.write(base64.b64decode(req.audioBase64))
-
-            i2v_mp4 = os.path.join(tmp, 'i2v.mp4')
-            lip_mp4 = os.path.join(tmp, 'lip.mp4')
-            mode = req.mode if req.mode in ('i2v', 'lipsync', 'both') else 'both'
-            t0 = time.time()
-            print(f'🎬 Bắt đầu render cảnh ({mode}) | prompt: {req.prompt[:90]}...')
             try:
-                if mode == 'i2v' or (mode == 'lipsync' and not audio_path):
-                    run_i2v(
-                        img_path, req.prompt, req.durationSec, i2v_mp4,
-                        mode=mode, style=req.style, quality=req.quality,
-                        steps=req.steps, num_frames=req.numFrames
-                    )
-                    final_mp4 = i2v_mp4
-                elif mode == 'lipsync':
-                    run_lipsync(img_path, audio_path, lip_mp4)
-                    final_mp4 = lip_mp4
-                else:
-                    run_i2v(
-                        img_path, req.prompt, req.durationSec, i2v_mp4,
-                        mode=mode, style=req.style, quality=req.quality,
-                        steps=req.steps, num_frames=req.numFrames
-                    )
-                    if audio_path:
-                        face_info = _analyze_faces(img_path)
-                        # Chỉ chạy lip-sync khi có ĐÚNG 1 khuôn mặt rõ (tránh nhép nhầm người nghe hoặc mờ mặt ở cảnh xa)
-                        if face_info['count'] == 1 and face_info['max_ratio'] >= 0.12 and req.speakerCount <= 1:
-                            try:
-                                engine_used = run_lipsync(i2v_mp4, audio_path, lip_mp4)
-                                print(f'   [LipSync] Dùng {engine_used} thành công!')
-                                final_mp4 = lip_mp4
-                            except Exception as e:
-                                print('⚠️ LipSync bỏ qua, giữ video Wan2.1 I2V:', e)
-                                final_mp4 = i2v_mp4
-                        else:
-                            print(f"ℹ️ Bỏ qua LipSync (faces={face_info['count']}, ratio={face_info['max_ratio']}, speakers={req.speakerCount}) -> giữ nguyên video Wan2.1 sắc nét!")
-                            final_mp4 = i2v_mp4
-                    else:
-                        final_mp4 = i2v_mp4
-                print(f'✅ Xong cảnh ({mode}) trong {time.time() - t0:.1f}s!')
+                final_mp4 = _render_animate_to_file(req, tmp)
                 with open(final_mp4, 'rb') as f:
                     return Response(content=f.read(), media_type='video/mp4')
             except Exception as e:

@@ -320,6 +320,30 @@ async function getMediaDuration(filePath) {
   }
 }
 
+async function probeClipLuma(filePath) {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffmpeg',
+      ['-hide_banner', '-loglevel', 'error', '-i', filePath, '-vf', 'select=eq(n\\,12),signalstats,metadata=print:file=-', '-frames:v', '1', '-f', 'null', '-'],
+      { env: ffmpegEnv(), timeout: 8000 }
+    );
+    const m = String(stdout || '').match(/YAVG=([\d.]+)/);
+    return m ? Number(m[1]) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function buildColorMatchFilter(clipLuma, targetLuma) {
+  if (!clipLuma || !targetLuma) return null;
+  const diff = targetLuma - clipLuma;
+  if (Math.abs(diff) < 12) return null;
+  // Chỉnh độ sáng & gamma cực nhẹ (giới hạn ±0.07) để đồng bộ ánh sáng giữa các cảnh mà không làm bệt màu
+  const brightness = Math.max(-0.07, Math.min(0.07, diff / 420));
+  const gamma = Math.max(0.93, Math.min(1.07, 1 + diff / 650));
+  return `eq=brightness=${brightness.toFixed(3)}:gamma=${gamma.toFixed(3)}`;
+}
+
 export async function normalizeVideoClip({ inputName, outputName, projectDir, durationSec, impactFlash = false }) {
   const dur = Math.max(1.5, Number(durationSec) || 4);
   const fullIn = path.join(projectDir, inputName);
@@ -466,9 +490,9 @@ export function writeSubtitleFiles({ projectDir, shots, xfadeSec = 0, title = ''
 
   shots.forEach((shot, i) => {
     const { start: clipStart, dur } = offsets[i];
-    const leadIn = i === 0 ? 0.12 : Math.max(0.12, xfadeSec + 0.05);
+    const leadIn = i === 0 ? 0.08 : Math.max(0.08, xfadeSec * 0.55);
     const start = clipStart + leadIn;
-    const end = Math.max(start + 0.3, clipStart + dur - (i < shots.length - 1 ? xfadeSec * 0.45 : 0.12));
+    const end = Math.max(start + 0.3, clipStart + dur - (i < shots.length - 1 ? xfadeSec * 0.4 : 0.08));
 
     const text = String(shot.subtitleText || shot.dialogueText || '').trim();
     if (!text) return;
@@ -568,12 +592,12 @@ async function generateAudioBed({
   const voiceLabels = [];
   const sfxLabels = [];
 
-  // Voice tracks (TTS nhân vật)
+  // Voice tracks (TTS nhân vật) — nối nhịp thoại sát để không có khoảng đứng im thừa
   shots.forEach((shot, i) => {
     if (!shot.voicePath) return;
     const fp = path.join(projectDir, shot.voicePath);
     if (!fs.existsSync(fp)) return;
-    const leadIn = i === 0 ? 0.14 : Math.max(0.14, xfadeSec + 0.08);
+    const leadIn = i === 0 ? 0.08 : Math.max(0.08, xfadeSec * 0.55);
     const startMs = Math.max(0, Math.round((offsets[i].start + leadIn) * 1000));
     inputs.push('-i', shot.voicePath);
     filterParts.push(
@@ -723,6 +747,16 @@ export async function assembleFinalVideo({
     const inputs = [];
     const fc = [];
     const clipDurs = [];
+    // Đo độ sáng trung vị (YAVG) của từng clip để tự đồng bộ ánh sáng giữa các cảnh liên tiếp (chống nhảy màu)
+    const clipLumas = [];
+    for (let i = 0; i < validShots.length; i++) {
+      clipLumas.push(await probeClipLuma(path.join(projectDir, validShots[i].clipPath)));
+    }
+    const validLumas = clipLumas.filter((v) => v > 10).sort((a, b) => a - b);
+    const targetLuma = validLumas.length
+      ? Math.max(75, Math.min(155, validLumas[Math.floor(validLumas.length / 2)]))
+      : 0;
+
     for (let i = 0; i < validShots.length; i++) {
       const s = validShots[i];
       const dur = Math.max(1.5, Number(s.durationSec) || 4);
@@ -738,6 +772,8 @@ export async function assembleFinalVideo({
           chain.push(`tpad=stop_mode=clone:stop_duration=${(dur - stretched + 0.1).toFixed(3)}`);
         }
       }
+      const cmFilter = buildColorMatchFilter(clipLumas[i], targetLuma);
+      if (cmFilter) chain.push(cmFilter);
       chain.push(`trim=duration=${dur},setpts=PTS-STARTPTS[v${i}]`);
       fc.push(chain.join(','));
     }

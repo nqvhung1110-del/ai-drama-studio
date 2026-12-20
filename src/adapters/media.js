@@ -196,7 +196,8 @@ export async function generateShotMedia({
   projectDir,
   mode,
   settings,
-  referencePaths = []
+  referencePaths = [],
+  deferWorkerMotion = false
 }) {
   const takeTag = `t${shot.takeNumber || 1}`;
   const imgName = `shot_${shotIndex}_${takeTag}.png`;
@@ -238,10 +239,14 @@ export async function generateShotMedia({
     let motionError = null;
     if (settings.imageProvider === 'aistudio') {
       const shouldCallWorker = Boolean(
+        !deferWorkerMotion &&
         settings.motionServerUrl &&
         String(settings.motionServerUrl).trim() &&
         !settings.reviewBeforeMotion
       );
+      if (deferWorkerMotion) {
+        return { imagePath: imgName, clipPath: clipName, rawVideoName, motionApplied: false, motionModeUsed: null, motionError: null, deferred: true };
+      }
       if (shouldCallWorker) {
         try {
           const voiceFullPath = shot.voicePath ? path.join(projectDir, shot.voicePath) : null;
