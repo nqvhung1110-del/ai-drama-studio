@@ -19,6 +19,7 @@ from typing import Optional
 
 os.environ['USE_TF'] = '0'
 os.environ['TRANSFORMERS_NO_TF'] = '1'
+os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
 
 import numpy as np
 import cv2
@@ -74,7 +75,17 @@ def get_i2v_pipe():
         if VRAM_GB >= 45:
             i2v_pipe.to('cuda')
         else:
-            i2v_pipe.enable_model_cpu_offload()
+            # L4 (22GB) / T4 (16GB): transformer 14B bf16 ~28GB > 22GB VRAM nên BẮT BUỘC dùng sequential offload + VAE tiling
+            try:
+                if hasattr(i2v_pipe.vae, 'enable_tiling'):
+                    i2v_pipe.vae.enable_tiling()
+                if hasattr(i2v_pipe.vae, 'enable_slicing'):
+                    i2v_pipe.vae.enable_slicing()
+            except Exception:
+                pass
+            i2v_pipe.enable_sequential_cpu_offload()
+            ACTIVE_ACCELERATORS.append('seq_offload_vae_tiling')
+            print(f'ℹ️ GPU {VRAM_GB:.1f}GB < 45GB -> bật sequential_cpu_offload + VAE tiling (chống OOM 100%)!')
         # 1. Thử bật SageAttention nếu có wheel tương thích trên Colab (tăng tốc attention ~1.5x)
         try:
             import torch.nn.functional as F
@@ -94,20 +105,21 @@ def get_i2v_pipe():
                 print('⚡ Đã bật SageAttention cho Wan2.1!')
         except Exception:
             pass
-        # 2. Bật FirstBlockCache (tương đương TeaCache trong diffusers >=0.33, tăng tốc 1.5x-1.8x giữ nguyên độ nét)
-        try:
-            from diffusers.hooks import apply_first_block_cache, FirstBlockCacheConfig
-            apply_first_block_cache(i2v_pipe.transformer, FirstBlockCacheConfig(threshold=0.08))
-            ACTIVE_ACCELERATORS.append('first_block_cache')
-            print('⚡ Đã bật FirstBlockCache cho Wan2.1 (tăng tốc ~1.6x)!')
-        except Exception:
+        # 2. Bật FirstBlockCache (chỉ khi full GPU A100 để tránh xung đột hook với sequential_cpu_offload trên L4)
+        if VRAM_GB >= 45:
             try:
-                from diffusers.hooks import apply_pyramid_attention_broadcast, PyramidAttentionBroadcastConfig
-                apply_pyramid_attention_broadcast(i2v_pipe.transformer, PyramidAttentionBroadcastConfig(spatial_attention_block_skip_range=2))
-                ACTIVE_ACCELERATORS.append('pab_cache')
-                print('⚡ Đã bật PyramidAttentionBroadcast cho Wan2.1!')
+                from diffusers.hooks import apply_first_block_cache, FirstBlockCacheConfig
+                apply_first_block_cache(i2v_pipe.transformer, FirstBlockCacheConfig(threshold=0.08))
+                ACTIVE_ACCELERATORS.append('first_block_cache')
+                print('⚡ Đã bật FirstBlockCache cho Wan2.1 (tăng tốc ~1.6x)!')
             except Exception:
-                pass
+                try:
+                    from diffusers.hooks import apply_pyramid_attention_broadcast, PyramidAttentionBroadcastConfig
+                    apply_pyramid_attention_broadcast(i2v_pipe.transformer, PyramidAttentionBroadcastConfig(spatial_attention_block_skip_range=2))
+                    ACTIVE_ACCELERATORS.append('pab_cache')
+                    print('⚡ Đã bật PyramidAttentionBroadcast cho Wan2.1!')
+                except Exception:
+                    pass
         print(f'✅ Đã nạp Wan2.1-I2V-14B (UniPC flow_shift=5.0 | {", ".join(ACTIVE_ACCELERATORS)}) sẵn sàng!')
     return i2v_pipe
 
