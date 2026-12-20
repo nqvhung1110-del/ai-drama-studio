@@ -229,6 +229,25 @@ textarea, input[type="text"], input[type="password"], input[type="number"], sele
   outline: none;
   transition: border-color 0.15s;
 }
+#quickMotionQuality {
+  width: auto !important;
+  max-width: 225px;
+  padding: 6px 10px !important;
+  font-size: 12px !important;
+  border-radius: 8px;
+}
+.shot-actions {
+  display: grid !important;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px !important;
+}
+.shot-actions .btn-sm {
+  padding: 5px 6px;
+  font-size: 11px;
+  white-space: nowrap;
+  text-align: center;
+  justify-content: center;
+}
 textarea:focus, input:focus, select:focus { border-color: var(--primary); }
 textarea { resize: vertical; line-height: 1.5; }
 

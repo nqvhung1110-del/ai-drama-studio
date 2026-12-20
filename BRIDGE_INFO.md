@@ -38,6 +38,6 @@ Tài liệu này giúp đối chiếu nhanh 2 đầu của Bridge mỗi khi ch�
 
 ## 4. Checklist nhanh khi gặp lỗi
 - **Chỉ bật duy nhất 1 script** `AI Studio Drama Bridge` trong Tampermonkey và chỉ mở **1 tab `aistudio.google.com`**.
-- **Nhìn tiêu đề bảng** ở góc trái tab AI Studio phải đúng `Drama Bridge v2.3 (3456)`.
+- **Nhìn tiêu đề bảng** ở góc trái tab AI Studio phải đúng `Drama Bridge v2.4 (3456)`.
 - **Mỗi khi sửa file trong `src/` hoặc `server.js`** → tắt & mở lại `Start-Studio.bat`.
 - **Mỗi khi sửa `userscript/aistudio-drama-bridge.user.js`** → dán đè vào Tampermonkey → Save → F5 tab AI Studio → gõ `Hi` 1 lần.

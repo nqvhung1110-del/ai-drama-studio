@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -20,6 +21,17 @@ from typing import Optional
 os.environ['USE_TF'] = '0'
 os.environ['TRANSFORMERS_NO_TF'] = '1'
 os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
+
+# Tự đọc HF_TOKEN từ Google Colab Secrets nếu có để tải model tốc độ cao (100+ MB/s)
+if not os.environ.get('HF_TOKEN'):
+    try:
+        from google.colab import userdata
+        _tok = userdata.get('HF_TOKEN')
+        if _tok:
+            os.environ['HF_TOKEN'] = _tok
+            print('🔑 Đã nạp HF_TOKEN từ Colab Secrets (tải tốc độ cao)!')
+    except Exception:
+        pass
 
 import numpy as np
 import cv2
@@ -49,12 +61,44 @@ VRAM_GB = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3) if torc
 
 print(f'🚀 GPU: {GPU_NAME} ({VRAM_GB:.1f} GB VRAM) | Model: {MODEL_ID}')
 
-i2v_pipe = None
-ACTIVE_ACCELERATORS = []
+# Giữ i2v_pipe sống xuyên suốt các lần importlib.reload(worker) để chạy lại ô [2] KHÔNG phải nạp lại Wan2.1!
+_CACHE_STATE = sys.modules.setdefault('_drama_worker_state', {})
+i2v_pipe = _CACHE_STATE.get('i2v_pipe')
+ACTIVE_ACCELERATORS = _CACHE_STATE.get('accelerators', [])
+
+
+def _install_sage_sdpa():
+    """Gắn SageAttention với đúng chữ ký (query, key, value) của PyTorch SDPA; chạy an toàn cả khi hot-reload ô [2]."""
+    try:
+        import torch.nn.functional as F
+        from sageattention import sageattn
+        _orig_sdpa = getattr(torch._C._nn, 'scaled_dot_product_attention', None) or _CACHE_STATE.get('orig_sdpa')
+        if _orig_sdpa is None:
+            return False
+        _CACHE_STATE['orig_sdpa'] = _orig_sdpa
+        def _sage_sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kw):
+            if attn_mask is None and dropout_p == 0.0 and query.is_cuda and query.dtype in (torch.float16, torch.bfloat16):
+                try:
+                    return sageattn(query, key, value, is_causal=is_causal)
+                except Exception:
+                    pass
+            return _orig_sdpa(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, **kw)
+        _sage_sdpa.__drama_sage__ = True
+        F.scaled_dot_product_attention = _sage_sdpa
+        if 'sageattention' not in ACTIVE_ACCELERATORS:
+            ACTIVE_ACCELERATORS.append('sageattention')
+        return True
+    except Exception:
+        return False
+
+# Chạy ngay khi import/reload để vá nóng luôn nếu ô [2] được chạy lại trên phiên đang mở
+_install_sage_sdpa()
 
 
 def get_i2v_pipe():
     global i2v_pipe, ACTIVE_ACCELERATORS
+    if i2v_pipe is None:
+        i2v_pipe = _CACHE_STATE.get('i2v_pipe')
     if i2v_pipe is None:
         ACTIVE_ACCELERATORS = ['tf32', 'flash_sdpa']
         print(f'⏳ Đang tải {MODEL_ID} (chỉ tải 1 lần trong phiên này)...')
@@ -87,24 +131,8 @@ def get_i2v_pipe():
             ACTIVE_ACCELERATORS.append('seq_offload_vae_tiling')
             print(f'ℹ️ GPU {VRAM_GB:.1f}GB < 45GB -> bật sequential_cpu_offload + VAE tiling (chống OOM 100%)!')
         # 1. Thử bật SageAttention nếu có wheel tương thích trên Colab (tăng tốc attention ~1.5x)
-        try:
-            import torch.nn.functional as F
-            from sageattention import sageattn
-            if not getattr(F.scaled_dot_product_attention, '__drama_sage__', False):
-                _orig_sdpa = F.scaled_dot_product_attention
-                def _sage_sdpa(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kw):
-                    if attn_mask is None and dropout_p == 0.0 and q.is_cuda and q.dtype in (torch.float16, torch.bfloat16):
-                        try:
-                            return sageattn(q, k, v, is_causal=is_causal)
-                        except Exception:
-                            pass
-                    return _orig_sdpa(q, k, v, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, **kw)
-                _sage_sdpa.__drama_sage__ = True
-                F.scaled_dot_product_attention = _sage_sdpa
-                ACTIVE_ACCELERATORS.append('sageattention')
-                print('⚡ Đã bật SageAttention cho Wan2.1!')
-        except Exception:
-            pass
+        if _install_sage_sdpa():
+            print('⚡ Đã bật SageAttention cho Wan2.1!')
         # 2. Bật FirstBlockCache (chỉ khi full GPU A100 để tránh xung đột hook với sequential_cpu_offload trên L4)
         if VRAM_GB >= 45:
             try:
@@ -120,6 +148,8 @@ def get_i2v_pipe():
                     print('⚡ Đã bật PyramidAttentionBroadcast cho Wan2.1!')
                 except Exception:
                     pass
+        _CACHE_STATE['i2v_pipe'] = i2v_pipe
+        _CACHE_STATE['accelerators'] = ACTIVE_ACCELERATORS
         print(f'✅ Đã nạp Wan2.1-I2V-14B (UniPC flow_shift=5.0 | {", ".join(ACTIVE_ACCELERATORS)}) sẵn sàng!')
     return i2v_pipe
 
@@ -448,8 +478,10 @@ if [ ! -d "/content/MuseTalk" ]; then
 fi
 cd /content/MuseTalk
 if ! $MT_PY -c "import torch, mmcv, mmdet, mmpose" 2>/dev/null; then
+  $MT_PIP -q install "setuptools<70" wheel cython
   $MT_PIP -q install torch==2.0.1 torchvision==0.15.2 torchaudio==2.0.2 --index-url https://download.pytorch.org/whl/cu118
   $MT_PIP -q install -r requirements.txt
+  $MT_PIP -q install --no-build-isolation chumpy || true
   $MT_PIP -q install --no-cache-dir -U openmim
   $MT_MIM install -q mmengine
   $MT_MIM install -q "mmcv==2.0.1"
@@ -952,18 +984,39 @@ def start_server_and_tunnel(port: int = 7860, ngrok_token: str = '', ngrok_domai
             print('⚠️ Bỏ qua MuseTalk, dùng Wav2Lip:', e)
     if PRELOAD_MODEL:
         get_i2v_pipe()
-    threading.Thread(
-        target=lambda: uvicorn.run(app, host='127.0.0.1', port=port, log_level='warning'),
-        daemon=True
-    ).start()
+
+    # Tắt server uvicorn cũ (nếu vừa chạy lại ô [2] để cập nhật code) để tránh lỗi Address already in use
+    old_srv = _CACHE_STATE.get('uvicorn_server')
+    if old_srv is not None:
+        try:
+            old_srv.should_exit = True
+            time.sleep(1.5)
+        except Exception:
+            pass
+
+    cfg = uvicorn.Config(app, host='127.0.0.1', port=port, log_level='warning')
+    srv = uvicorn.Server(cfg)
+    _CACHE_STATE['uvicorn_server'] = srv
+    threading.Thread(target=srv.run, daemon=True).start()
     time.sleep(2)
-    print(f'✅ FastAPI Worker đang chạy tại http://127.0.0.1:{port}')
+    print(f'✅ FastAPI Worker mới nhất đang chạy tại http://127.0.0.1:{port}')
+
+    # Giữ nguyên đường hầm Cloudflare/Ngrok cũ nếu vẫn đang sống -> không cần copy/dán lại link khi update code!
+    existing_url = _CACHE_STATE.get('public_url')
+    cf_proc = _CACHE_STATE.get('cf_proc')
+    if existing_url and (ngrok_token or (cf_proc is not None and cf_proc.poll() is None)):
+        print('=' * 62)
+        print('🔗 GIỮ NGUYÊN LINK CŨ (không cần dán lại vào AI Drama Studio):')
+        print('   ' + existing_url)
+        print('=' * 62)
+        return existing_url
 
     if ngrok_token:
         from pyngrok import ngrok
         ngrok.set_auth_token(ngrok_token)
         kwargs = {'domain': ngrok_domain} if ngrok_domain else {}
         tunnel = ngrok.connect(port, 'http', **kwargs)
+        _CACHE_STATE['public_url'] = tunnel.public_url
         print('=' * 62)
         print('🔗 LINK CỐ ĐỊNH NGROK (dán vào AI Drama Studio):')
         print('   ' + tunnel.public_url)
@@ -978,6 +1031,7 @@ def start_server_and_tunnel(port: int = 7860, ngrok_token: str = '', ngrok_domai
             stderr=subprocess.STDOUT,
             text=True
         )
+        _CACHE_STATE['cf_proc'] = proc
         for line in proc.stdout:
             m = re.search(r'https://[a-z0-9-]+\.trycloudflare\.com', line)
             if m and not found_url:
@@ -989,6 +1043,7 @@ def start_server_and_tunnel(port: int = 7860, ngrok_token: str = '', ngrok_domai
             break
         time.sleep(0.5)
     if found_url:
+        _CACHE_STATE['public_url'] = found_url[0]
         print('=' * 62)
         print('🔗 COPY LINK NÀY DÁN VÀO AI DRAMA STUDIO (Motion & Lip-Sync Worker URL):')
         print('   ' + found_url[0])

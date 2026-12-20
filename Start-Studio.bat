@@ -5,6 +5,8 @@ if "%APP_DIR:~-1%"=="\" set "APP_DIR=%APP_DIR:~0,-1%"
 cd /d "%APP_DIR%"
 set "TEMP=%APP_DIR%\.cache"
 set "TMP=%APP_DIR%\.cache"
+REM Tu dong dong tien trinh cu dang chiem cong 3456 de 1-click restart khong bi loi EADDRINUSE
+for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":3456 " ^| findstr "LISTENING"') do taskkill /F /PID %%a >nul 2>&1
 echo.
 echo ============================================
 echo   AI Drama Studio - Dang khoi dong...

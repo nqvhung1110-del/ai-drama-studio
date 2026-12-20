@@ -989,8 +989,27 @@ function init() {
 
   checkHealth();
   api('/api/settings').then((s) => {
-    if (quickQ && s?.motionQuality) quickQ.value = s.motionQuality;
-    if (quickRev) quickRev.checked = Boolean(s?.reviewScriptFirst);
+    if (!s) return;
+    if (quickQ && s.motionQuality) quickQ.value = s.motionQuality;
+    if (quickRev) quickRev.checked = Boolean(s.reviewScriptFirst);
+    // Tự đồng bộ chế độ/thể loại/thời lượng mặc định từ settings để F5 không bị rơi về "Demo miễn phí"
+    const defaults = {
+      mode: s.mode || 'api',
+      style: s.defaultStyle || 'drama',
+      duration: Number(s.defaultDuration) || 20,
+      dialogueLang: s.defaultDialogueLang || 'vi'
+    };
+    for (const [group, val] of Object.entries(defaults)) {
+      const row = document.querySelector(`.chip-row[data-group="${group}"]`);
+      if (!row) continue;
+      const targetBtn = row.querySelector(`.chip[data-value="${val}"]`);
+      if (targetBtn) {
+        row.querySelectorAll('.chip').forEach((b) => b.classList.remove('active'));
+        targetBtn.classList.add('active');
+        state.options[group] = group === 'duration' ? Number(val) : val;
+      }
+    }
+    syncModePill();
   }).catch(() => {});
   loadProjects();
 }

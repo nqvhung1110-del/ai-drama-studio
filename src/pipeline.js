@@ -776,6 +776,8 @@ export function startAnimateExistingProject(projectId) {
         } catch (err) {
           console.warn(`[pipeline] Tạo chuyển động cảnh ${i + 1} lỗi:`, err.message);
           failedNotes.push(`Cảnh ${i + 1}: ${err.message}`);
+          shots[i] = { ...shot, motionError: err.message || 'Lỗi từ Motion Worker' };
+          project = updateProject(projectId, { shots });
           try { if (fs.existsSync(rawPath)) fs.unlinkSync(rawPath); } catch { /* ignore */ }
         }
       }
