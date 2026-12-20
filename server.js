@@ -18,9 +18,9 @@ import {
 } from './src/store.js';
 import { checkFfmpegAvailable, normalizeVideoClip } from './src/media/ffmpeg.js';
 import { checkComfyuiHealth } from './src/adapters/media.js';
-import { checkMotionServerHealth, pickShotMotionMode, buildMotionPrompt } from './src/adapters/lipsync.js';
+import { checkMotionServerHealth, pickShotMotionMode, buildMotionPrompt, resolveMotionPreset } from './src/adapters/lipsync.js';
 import { bridgeStatus, pollJob, pingBridge, completeJob, failJob } from './src/adapters/bridge.js';
-import { startAutoPilot, startResumeProject, startRerollShot, startReassemble, startAnimateExistingProject, isProjectRunning } from './src/pipeline.js';
+import { startAutoPilot, startResumeProject, startRerollShot, startReassemble, startAnimateExistingProject, startAnimateSingleShot, isProjectRunning } from './src/pipeline.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -404,6 +404,16 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, enrichProject(saveProject({ ...p, shots })));
     }
 
+    // Animate a single shot via Motion & Lip-Sync Worker (keeps original image, 0 image tokens)
+    const animateShotMatch = pathname.match(/^\/api\/projects\/([^/]+)\/shots\/([^/]+)\/animate$/);
+    if (animateShotMatch && method === 'POST') {
+      const [, id, shotId] = animateShotMatch;
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      startAnimateSingleShot(id, shotId);
+      return sendJson(res, 202, enrichProject(getProject(id)));
+    }
+
     // Reroll single shot
     const rerollMatch = pathname.match(/^\/api\/projects\/([^/]+)\/shots\/([^/]+)\/reroll$/);
     if (rerollMatch && method === 'POST') {
@@ -461,13 +471,19 @@ const server = http.createServer(async (req, res) => {
           fs.copyFileSync(path.join(projectDir, s.voicePath), path.join(tmpPackDir, voiceFile));
         }
         const mode = pickShotMotionMode(s, settings.motionMode || 'auto');
+        const dur = s.durationSec || 4;
+        const preset = resolveMotionPreset(settings.motionQuality || 'balanced', dur);
         manifestShots.push({
           orderIndex: i,
           id: s.id,
           mode,
-          prompt: buildMotionPrompt(s, mode),
+          quality: preset.quality,
+          steps: preset.steps,
+          numFrames: preset.numFrames,
+          speakerCount: Array.isArray(s.characterIds) && s.characterIds.length > 0 ? s.characterIds.length : 1,
+          prompt: buildMotionPrompt(s, mode, p.style || 'drama'),
           motionEffect: s.motionEffect || 'zoom_in',
-          durationSec: s.durationSec || 4,
+          durationSec: dur,
           emotion: s.emotion || 'calm',
           imageFile,
           voiceFile
@@ -475,7 +491,7 @@ const server = http.createServer(async (req, res) => {
       }
       fs.writeFileSync(
         path.join(tmpPackDir, 'manifest.json'),
-        JSON.stringify({ projectId: id, title: p.title, style: p.style, shots: manifestShots }, null, 2),
+        JSON.stringify({ projectId: id, title: p.title, style: p.style, motionQuality: settings.motionQuality || 'balanced', shots: manifestShots }, null, 2),
         'utf8'
       );
       try {

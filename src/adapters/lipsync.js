@@ -25,6 +25,8 @@ export async function checkMotionServerHealth(url) {
       reachable: res.ok && Boolean(data.ok !== false),
       status: res.status,
       gpu: data.gpu || '',
+      lipsyncEngine: data.lipsyncEngine || '',
+      presets: Array.isArray(data.presets) ? data.presets : [],
       capabilities: Array.isArray(data.capabilities) ? data.capabilities : []
     };
   } catch (err) {
@@ -37,10 +39,10 @@ export function pickShotMotionMode(shot, configuredMode = 'auto') {
   const cam = String(shot?.cameraType || '').toLowerCase();
   const prompt = String(shot?.visualPrompt || '').toLowerCase();
   const text = `${cam} ${prompt}`;
-  const isCloseFace = /cận cảnh|cận mặt|phản ứng|ánh mắt|\bclose[\s-]?up\b|\bportrait\b/i.test(text);
   const isAction = shot?.motionEffect === 'shake' || /toàn cảnh|hành động|rượt đuổi|chạy|đánh nhau|bước đi|\b(wide|action|walking|running|fighting|chase)\b/i.test(text);
-  if (isCloseFace && !isAction) return 'lipsync';
-  if (isAction && !isCloseFace) return 'i2v';
+  // Luôn chạy Wan2.1-I2V trước cho cảnh cận mặt ('both') để có chớp mắt, quay đầu, cử động tự nhiên;
+  // tuyệt đối không chạy Wav2Lip trực tiếp lên ảnh tĩnh (gây đơ tượng hoặc lỗi 500 rơi về Ken Burns).
+  if (isAction) return 'i2v';
   return 'both';
 }
 
@@ -75,6 +77,10 @@ export function buildMotionPrompt(shot, effectiveMode, style = 'drama') {
         : 'character speaks expressively with clear natural lip movement, natural eye blinking, micro eyebrow motion, subtle breathing and hand gestures'
     );
   }
+  const speakerCount = Array.isArray(shot?.characterIds) && shot.characterIds.length > 0 ? shot.characterIds.length : 1;
+  if (speakerCount >= 2) {
+    parts.push('the speaking character talks expressively with clear lip movement and hand gestures while the other character reacts with natural eye movement and blinking');
+  }
   if (style === 'action') {
     parts.push('high-speed fluid anime/CG action physics, impactful kinetic motion, billowing fabric');
   } else {
@@ -84,9 +90,27 @@ export function buildMotionPrompt(shot, effectiveMode, style = 'drama') {
   return parts.join(', ');
 }
 
+export const MOTION_QUALITY_PRESETS = {
+  fast: { quality: 'fast', steps: 14, maxFrames: 49, label: 'Nhanh (~35s/cảnh)' },
+  balanced: { quality: 'balanced', steps: 20, maxFrames: 65, label: 'Cân bằng (~50s/cảnh)' },
+  high: { quality: 'high', steps: 26, maxFrames: 81, label: 'Nét cao (~65s/cảnh)' }
+};
+
+export function resolveMotionPreset(quality = 'balanced', durationSec = 4) {
+  const key = String(quality || 'balanced').toLowerCase();
+  const preset = MOTION_QUALITY_PRESETS[key] || MOTION_QUALITY_PRESETS.balanced;
+  const baseFrames = durationSec <= 3.3 ? 49 : durationSec <= 4.4 ? 65 : 81;
+  return {
+    quality: preset.quality,
+    steps: preset.steps,
+    numFrames: Math.min(baseFrames, preset.maxFrames)
+  };
+}
+
 export async function animateShotWithWorker({
   serverUrl,
   motionMode = 'auto',
+  motionQuality = 'balanced',
   style = 'drama',
   shot,
   imagePath,
@@ -103,6 +127,8 @@ export async function animateShotWithWorker({
   const audioBase64 = hasAudio ? fs.readFileSync(voicePath).toString('base64') : null;
   let effectiveMode = pickShotMotionMode(shot, motionMode);
   if (!hasAudio && effectiveMode === 'lipsync') effectiveMode = 'i2v';
+  const durationSec = Math.max(1.5, Math.min(8, Number(shot.durationSec) || 4));
+  const preset = resolveMotionPreset(motionQuality, durationSec);
 
   const res = await fetch(`${baseUrl}/animate`, {
     method: 'POST',
@@ -111,9 +137,13 @@ export async function animateShotWithWorker({
     body: JSON.stringify({
       mode: effectiveMode,
       style,
+      quality: preset.quality,
+      steps: preset.steps,
+      numFrames: preset.numFrames,
+      speakerCount: Array.isArray(shot?.characterIds) && shot.characterIds.length > 0 ? shot.characterIds.length : 1,
       prompt: buildMotionPrompt(shot, effectiveMode, style),
       motionEffect: shot.motionEffect || 'zoom_in',
-      durationSec: Math.max(1.5, Math.min(8, Number(shot.durationSec) || 4)),
+      durationSec,
       imageBase64: imgBuf.toString('base64'),
       imageMime,
       audioBase64

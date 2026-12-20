@@ -158,6 +158,11 @@
           <div class="card-head">
             <h3>Danh sách cảnh quay</h3>
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <select id="quickMotionQuality" class="btn btn-secondary btn-sm" title="Tốc độ & chất lượng render Wan2.1 trên Colab GPU" style="padding:5px 8px;">
+                <option value="fast">⚡ Nhanh (~35s/cảnh · test)</option>
+                <option value="balanced" selected>⚖️ Cân bằng (~50s/cảnh)</option>
+                <option value="high">💎 Nét cao (~65s/cảnh · TikTok)</option>
+              </select>
               <button id="animateProjectBtn" class="btn btn-primary btn-sm" type="button">🎬 Tạo chuyển động (giữ ảnh)</button>
               <a id="exportPackBtn" class="btn btn-secondary btn-sm" href="#">📦 Xuất gói (.zip)</a>
               <button id="importPackBtn" class="btn btn-secondary btn-sm" type="button">📥 Nhập clip (.zip)</button>
@@ -302,14 +307,24 @@
           </div>
           <span id="motionStatus" class="muted small">Để trống sẽ dùng Ken Burns. Mở <code>colab/lipsync_server.ipynb</code> trên Colab T4 free để có di chuyển hành động + nhép miệng thật!</span>
         </div>
-        <div class="field-row">
-          <label for="sMotionMode">Chế độ chuyển động nhân vật (khi có Worker URL)</label>
-          <select id="sMotionMode">
-            <option value="auto">Tự động (cận mặt → Lip-Sync, hành động → I2V, còn lại → Cả hai)</option>
-            <option value="both">Hành động + Nhép miệng (I2V rồi Lip-Sync)</option>
-            <option value="i2v">Chỉ di chuyển hành động (Image-to-Video)</option>
-            <option value="lipsync">Chỉ nhép miệng &amp; biểu cảm mặt (Lip-Sync)</option>
-          </select>
+        <div class="field-grid">
+          <div class="field-row">
+            <label for="sMotionMode">Chế độ chuyển động nhân vật</label>
+            <select id="sMotionMode">
+              <option value="auto">Tự động (thoại → I2V+LipSync, hành động → I2V)</option>
+              <option value="both">Hành động + Nhép miệng (Wan2.1 + MuseTalk/Wav2Lip)</option>
+              <option value="i2v">Chỉ di chuyển hành động (Wan2.1 I2V)</option>
+              <option value="lipsync">Chỉ nhép miệng (Lip-Sync)</option>
+            </select>
+          </div>
+          <div class="field-row">
+            <label for="sMotionQuality">Preset tốc độ render (Wan2.1)</label>
+            <select id="sMotionQuality">
+              <option value="fast">⚡ Nhanh (~35s/cảnh · 14 steps · 49f)</option>
+              <option value="balanced">⚖️ Cân bằng (~50s/cảnh · 20 steps · 65f)</option>
+              <option value="high">💎 Nét cao (~65s/cảnh · 26 steps · 81f)</option>
+            </select>
+          </div>
         </div>
 
         <hr class="divider" />

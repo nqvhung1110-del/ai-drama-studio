@@ -233,8 +233,10 @@ export async function generateShotMedia({
     // khi đính kèm ảnh base64 vào wire format này. Giữ đồng nhất bằng appearance anchor + stylePreset.
     const refImages = [];
     await generateImage({ prompt: imgPrompt, outputPath: imgPath, settings, refImages });
+    let motionApplied = false;
+    let motionModeUsed = null;
+    let motionError = null;
     if (settings.imageProvider === 'aistudio') {
-      let animated = false;
       const shouldCallWorker = Boolean(
         settings.motionServerUrl &&
         String(settings.motionServerUrl).trim() &&
@@ -243,9 +245,10 @@ export async function generateShotMedia({
       if (shouldCallWorker) {
         try {
           const voiceFullPath = shot.voicePath ? path.join(projectDir, shot.voicePath) : null;
-          await animateShotWithWorker({
+          const animRes = await animateShotWithWorker({
             serverUrl: settings.motionServerUrl,
             motionMode: settings.motionMode || 'auto',
+            motionQuality: settings.motionQuality || 'balanced',
             style,
             shot,
             imagePath: imgPath,
@@ -259,12 +262,14 @@ export async function generateShotMedia({
             durationSec: shot.durationSec,
             impactFlash: style === 'action' || shot.sfx === 'hit'
           });
-          animated = true;
+          motionApplied = true;
+          motionModeUsed = animRes?.modeUsed || 'both';
         } catch (err) {
-          console.warn(`[media] Motion/LipSync Worker lỗi ở cảnh ${shotIndex + 1}, chuyển sang Ken Burns:`, err.message);
+          motionError = err.message || 'Lỗi không xác định từ Motion Worker.';
+          console.warn(`[media] Motion/LipSync Worker lỗi ở cảnh ${shotIndex + 1}, chuyển sang Ken Burns:`, motionError);
         }
       }
-      if (!animated) {
+      if (!motionApplied) {
         await renderClipFromImage({
           imageName: imgName,
           outputName: clipName,
@@ -288,8 +293,11 @@ export async function generateShotMedia({
           projectDir,
           durationSec: shot.durationSec
         });
+        motionApplied = true;
+        motionModeUsed = 'fal-i2v';
       } catch (err) {
-        console.warn(`[media] fal.ai video lỗi ở cảnh ${shotIndex + 1}, chuyển sang Ken Burns:`, err.message);
+        motionError = err.message || 'Lỗi fal.ai video.';
+        console.warn(`[media] fal.ai video lỗi ở cảnh ${shotIndex + 1}, chuyển sang Ken Burns:`, motionError);
         await renderClipFromImage({
           imageName: imgName,
           outputName: clipName,
@@ -299,7 +307,7 @@ export async function generateShotMedia({
         });
       }
     }
-    return { imagePath: imgName, clipPath: clipName };
+    return { imagePath: imgName, clipPath: clipName, motionApplied, motionModeUsed, motionError };
   }
 
   // Mock / Demo mode (100% local FFmpeg, $0)

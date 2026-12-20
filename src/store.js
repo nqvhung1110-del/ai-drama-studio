@@ -50,6 +50,7 @@ export const DEFAULT_SETTINGS = {
   comfyuiUrl: 'http://127.0.0.1:8188',
   motionServerUrl: '',
   motionMode: 'auto', // 'auto' | 'both' | 'i2v' | 'lipsync'
+  motionQuality: 'balanced', // 'fast' | 'balanced' | 'high'
   reviewBeforeMotion: false,
   defaultDuration: 20,
   defaultStyle: 'drama',

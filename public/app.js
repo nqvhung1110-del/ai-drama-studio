@@ -275,7 +275,7 @@ function renderActiveProject() {
     $('#shotsCard').classList.remove('hidden');
     const shotsSig = JSON.stringify([
       Boolean(p.isRunning),
-      shots.map((s) => [s.id, s.imageUrl || '', s.durationSec, s.takeNumber, s.cameraType, s.motionEffect, s.subtitleText, s.status])
+      shots.map((s) => [s.id, s.imageUrl || '', s.durationSec, s.takeNumber, s.cameraType, s.motionEffect, s.subtitleText, s.status, Boolean(s.motionApplied), s.motionError || ''])
     ]);
     if (shotsSig !== state.lastShotsSig) {
       state.lastShotsSig = shotsSig;
@@ -289,12 +289,13 @@ function renderActiveProject() {
               <span class="shot-badge">Cảnh ${idx + 1} · ${s.durationSec}s${s.takeNumber > 1 ? ` · T${s.takeNumber}` : ''}</span>
             </div>
             <div class="shot-body">
-              <div class="shot-meta">${escapeHtml(s.cameraType)} · ${escapeHtml(s.motionEffect)}</div>
+              <div class="shot-meta">${escapeHtml(s.cameraType)} · ${escapeHtml(s.motionEffect)} ${s.motionApplied ? '<span style="color:#4ade80;font-weight:700;">· 🎬 Video AI</span>' : (s.motionError ? `<span style="color:#f87171;font-weight:700;" title="${escapeHtml(s.motionError)}">· ⚠️ Lỗi AI (Ken Burns)</span>` : '<span style="color:#fbbf24;">· Ảnh tĩnh</span>')}</div>
               <div class="shot-sub">${escapeHtml(s.subtitleText)}</div>
               <div class="shot-actions">
                 <button type="button" class="btn btn-secondary btn-sm btn-edit-shot" data-id="${escapeHtml(s.id)}" ${disabled}>✏️ Sửa</button>
-                <button type="button" class="btn btn-secondary btn-sm btn-reroll-shot" data-id="${escapeHtml(s.id)}" ${disabled}>🔄 Tạo lại</button>
-                <button type="button" class="btn btn-secondary btn-sm btn-upload-clip" data-id="${escapeHtml(s.id)}" style="grid-column: 1 / -1;" ${disabled}>📤 ${s.customClip ? 'Đổi clip MP4 ✓' : 'Thay clip MP4'}</button>
+                <button type="button" class="btn btn-secondary btn-sm btn-reroll-shot" data-id="${escapeHtml(s.id)}" ${disabled}>🔄 Vẽ lại</button>
+                <button type="button" class="btn btn-secondary btn-sm btn-animate-shot" data-id="${escapeHtml(s.id)}" ${disabled}>🎬 Động lại</button>
+                <button type="button" class="btn btn-secondary btn-sm btn-upload-clip" data-id="${escapeHtml(s.id)}" ${disabled}>📤 ${s.customClip ? 'MP4 ✓' : 'Clip MP4'}</button>
               </div>
             </div>
           </div>`;
@@ -306,6 +307,9 @@ function renderActiveProject() {
       });
       $$('.btn-reroll-shot').forEach((btn) => {
         btn.addEventListener('click', () => rerollShot(btn.dataset.id));
+      });
+      $$('.btn-animate-shot').forEach((btn) => {
+        btn.addEventListener('click', () => animateSingleShot(btn.dataset.id));
       });
       $$('.btn-upload-clip').forEach((btn) => {
         btn.addEventListener('click', () => uploadShotClip(btn.dataset.id));
@@ -419,6 +423,19 @@ async function uploadShotClip(shotId) {
     }
   };
   input.click();
+}
+
+async function animateSingleShot(shotId) {
+  if (!state.activeProjectId) return;
+  try {
+    const p = await api(`/api/projects/${state.activeProjectId}/shots/${shotId}/animate`, { method: 'POST' });
+    state.activeProject = p;
+    renderActiveProject();
+    managePolling(p);
+    showToast('Đang tạo lại chuyển động cho đúng cảnh này trên Colab GPU...');
+  } catch (err) {
+    showToast(err.message);
+  }
 }
 
 async function rerollShot(shotId) {
@@ -621,6 +638,9 @@ async function openSettings() {
     $('#sFalVideoModel').value = s.falVideoModel || '';
     $('#sMotionUrl').value = s.motionServerUrl || '';
     $('#sMotionMode').value = s.motionMode || 'auto';
+    $('#sMotionQuality').value = s.motionQuality || 'balanced';
+    const quickQ = $('#quickMotionQuality');
+    if (quickQ) quickQ.value = s.motionQuality || 'balanced';
     $('#sComfyUrl').value = s.comfyuiUrl || 'http://127.0.0.1:8188';
     $('#sSubBurnIn').checked = Boolean(s.subtitleBurnIn);
     $('#sSfxEnabled').checked = Boolean(s.sfxEnabled);
@@ -662,6 +682,7 @@ async function saveSettingsForm(e) {
         falVideoModel: $('#sFalVideoModel').value.trim(),
         motionServerUrl: $('#sMotionUrl').value.trim(),
         motionMode: $('#sMotionMode').value,
+        motionQuality: $('#sMotionQuality').value,
         comfyuiUrl: $('#sComfyUrl').value.trim(),
         subtitleBurnIn: $('#sSubBurnIn').checked,
         sfxEnabled: $('#sSfxEnabled').checked,
@@ -672,6 +693,8 @@ async function saveSettingsForm(e) {
       })
     });
     closeSettings();
+    const quickQ = $('#quickMotionQuality');
+    if (quickQ) quickQ.value = $('#sMotionQuality').value;
     showToast('Đã lưu cài đặt!');
   } catch (err) {
     showToast(err.message);
@@ -689,7 +712,8 @@ async function pingMotion() {
     const res = await api(`/api/motion/ping?url=${encodeURIComponent(url)}`);
     if (res.reachable) {
       const caps = (res.capabilities || []).join(', ') || 'ready';
-      $('#motionStatus').textContent = `✅ Kết nối thành công! (${res.gpu || 'GPU'} · ${caps})`;
+      const lip = res.lipsyncEngine ? ` · LipSync: ${res.lipsyncEngine}` : '';
+      $('#motionStatus').textContent = `✅ Kết nối thành công! (${res.gpu || 'GPU'}${lip} · ${caps})`;
     } else {
       $('#motionStatus').textContent = `❌ Chưa kết nối được (${res.error || res.status})`;
     }
@@ -747,7 +771,26 @@ function init() {
   $('#cancelShotBtn').addEventListener('click', closeShotModal);
   $('#shotForm').addEventListener('submit', saveShotEdit);
 
+  const quickQ = $('#quickMotionQuality');
+  if (quickQ) {
+    quickQ.addEventListener('change', async () => {
+      try {
+        await api('/api/settings', {
+          method: 'PUT',
+          body: JSON.stringify({ motionQuality: quickQ.value })
+        });
+        const label = quickQ.options[quickQ.selectedIndex]?.text || quickQ.value;
+        showToast(`Đã đổi preset render: ${label}`);
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+  }
+
   checkHealth();
+  api('/api/settings').then((s) => {
+    if (quickQ && s?.motionQuality) quickQ.value = s.motionQuality;
+  }).catch(() => {});
   loadProjects();
 }
 

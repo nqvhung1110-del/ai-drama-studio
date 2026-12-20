@@ -657,10 +657,33 @@ async function generateAudioBed({
   ], projectDir);
 }
 
-function getXfadeTransition(style) {
-  if (style === 'action') return 'smoothleft';
-  if (style === 'romance') return 'fade';
-  if (style === 'horror') return 'fadeblack';
+function getXfadeDuration(style) {
+  if (style === 'action') return 0.15;   // Cắt cảnh siêu nhanh, dứt khoát theo nhịp hành động
+  if (style === 'romance') return 0.32;  // Chuyển mượt lãng mạn
+  if (style === 'horror') return 0.26;
+  return 0.24;                           // Drama gọn gàng
+}
+
+function getXfadeTransitionForCut(style, nextShot, cutIndex = 0) {
+  const sfx = String(nextShot?.sfx || '').toLowerCase();
+  const motion = String(nextShot?.motionEffect || '').toLowerCase();
+
+  if (style === 'action') {
+    // Ưu tiên zoom-cut khi có va chạm/rung, xen kẽ whip-pan (slideleft/slideright/hblur) cho các pha rượt đuổi
+    if (sfx === 'hit' || motion === 'shake') return 'zoomin';
+    const actionCycle = ['slideleft', 'zoomin', 'slideright', 'hblur', 'smoothleft', 'smoothright'];
+    return actionCycle[cutIndex % actionCycle.length];
+  }
+  if (style === 'romance') {
+    return cutIndex % 2 === 0 ? 'fade' : 'dissolve';
+  }
+  if (style === 'horror') {
+    const horrorCycle = ['fadeblack', 'dissolve', 'pixelize'];
+    return horrorCycle[cutIndex % horrorCycle.length];
+  }
+  // Drama: bình thường fadeblack, nhưng gặp cảnh cao trào (hit/shake) thì cắt zoom-cut, gặp whoosh thì whip-pan
+  if (sfx === 'hit' || motion === 'shake') return 'zoomin';
+  if (sfx === 'whoosh') return 'smoothleft';
   return 'fadeblack';
 }
 
@@ -680,7 +703,7 @@ export async function assembleFinalVideo({
   }
 
   const useXfade = Boolean(xfadeEnabled && validShots.length >= 2);
-  const xfadeSec = useXfade ? 0.28 : 0;
+  const xfadeSec = useXfade ? getXfadeDuration(project.style) : 0;
 
   const { totalDuration } = writeSubtitleFiles({ projectDir, shots: validShots, xfadeSec, title: project.title || '' });
   await generateAudioBed({
@@ -699,7 +722,6 @@ export async function assembleFinalVideo({
     // Gộp xfade + burn-in phụ đề ASS + mux audio trong 1 lần encode duy nhất (nhanh gấp đôi, không giảm chất lượng H.264)
     const inputs = [];
     const fc = [];
-    const transition = getXfadeTransition(project.style);
     const clipDurs = [];
     for (let i = 0; i < validShots.length; i++) {
       const s = validShots[i];
@@ -728,6 +750,7 @@ export async function assembleFinalVideo({
       const next = `[v${i}]`;
       const isLast = i === validShots.length - 1;
       const out = isLast ? (subtitleBurnIn ? '[vxf]' : '[vout]') : `[vx${i}]`;
+      const transition = getXfadeTransitionForCut(project.style, validShots[i], i - 1);
       const offset = Math.max(0.1, Number((accDur - xfadeSec).toFixed(3)));
       fc.push(`${prev}${next}xfade=transition=${transition}:duration=${xfadeSec}:offset=${offset}${out}`);
       prev = out;

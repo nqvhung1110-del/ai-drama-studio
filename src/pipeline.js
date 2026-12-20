@@ -211,6 +211,7 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
         // 2. Tạo ảnh (chỉ gọi AI khi ảnh chưa tồn tại!) + render clip
         let imgPath = shot.imagePath || defaultImg;
         let clipPath = shot.clipPath || defaultClip;
+        let media = null;
         if (resume && hasImg) {
           if (!hasClip) {
             await renderClipFromImage({
@@ -222,7 +223,17 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
             });
           }
         } else {
-          const media = await generateShotMedia({
+          if (settings.motionServerUrl && !settings.reviewBeforeMotion) {
+            updateProject(projectId, {
+              progress: {
+                step: 2,
+                label: `Cảnh ${i + 1}/${updatedShots.length}: Vẽ ảnh + render Wan2.1...`,
+                detail: 'Colab GPU đang render chuyển động (~1–2 phút/cảnh, không phải bị treo)',
+                percent: pct
+              }
+            });
+          }
+          media = await generateShotMedia({
             shot: withLooks(shot, updatedChars),
             shotIndex: i,
             totalShots: updatedShots.length,
@@ -241,6 +252,9 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
           ...shot,
           imagePath: imgPath,
           clipPath,
+          motionApplied: media ? Boolean(media.motionApplied) : Boolean(shot.motionApplied),
+          motionModeUsed: media ? (media.motionModeUsed || null) : (shot.motionModeUsed || null),
+          motionError: media ? (media.motionError || null) : (shot.motionError || null),
           status: 'done'
         };
         updateProject(projectId, { shots: updatedShots });
@@ -266,14 +280,18 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
         xfadeEnabled: settings.xfadeEnabled !== false
       });
 
+      const failedMotionShots = (project.shots || [])
+        .map((s, idx) => (s.motionError ? `Cảnh ${idx + 1}: ${s.motionError}` : null))
+        .filter(Boolean);
       updateProject(projectId, {
         status: 'completed',
+        error: failedMotionShots.length ? `Video đã xuất nhưng một số cảnh fallback Ken Burns: ${failedMotionShots.join(' | ')}` : null,
         outputVideo: out.outputVideo,
         outputSrt: out.outputSrt,
         actualDuration: out.totalDuration,
         progress: {
           step: 3,
-          label: 'Hoàn tất xuất phim!',
+          label: failedMotionShots.length ? 'Hoàn tất (có cảnh ảnh tĩnh fallback)' : 'Hoàn tất xuất phim!',
           detail: `Video 1080×1920 (${out.totalDuration}s) đã sẵn sàng`,
           percent: 100
         }
@@ -615,6 +633,7 @@ export function startAnimateExistingProject(projectId) {
           const res = await animateShotWithWorker({
             serverUrl,
             motionMode: settings.motionMode || 'auto',
+            motionQuality: settings.motionQuality || 'balanced',
             style: project.style || 'drama',
             shot,
             imagePath: imgPath,
@@ -681,6 +700,134 @@ export function startAnimateExistingProject(projectId) {
         progress: {
           step: 0,
           label: 'Lỗi tạo chuyển động',
+          detail: err.message || 'Lỗi không xác định',
+          percent: 0
+        }
+      });
+    } finally {
+      activeJobs.delete(projectId);
+    }
+  })();
+}
+
+export function startAnimateSingleShot(projectId, shotId) {
+  if (activeJobs.has(projectId)) {
+    const err = new Error('Phim này đang được xử lý, vui lòng chờ hoàn tất.');
+    err.statusCode = 409;
+    throw err;
+  }
+  activeJobs.add(projectId);
+
+  (async () => {
+    try {
+      const settings = getSettings();
+      let project = getProject(projectId);
+      if (!project) return;
+      const serverUrl = String(settings.motionServerUrl || '').trim();
+      if (!serverUrl) {
+        throw new Error('Chưa nhập Motion & Lip-Sync Worker URL trong mục Cài đặt API.');
+      }
+      const projectDir = getProjectDir(projectId);
+      const idx = (project.shots || []).findIndex((s) => s.id === shotId);
+      if (idx === -1) throw new Error('Không tìm thấy cảnh quay.');
+
+      const shot = project.shots[idx];
+      const imgPath = shot.imagePath ? path.join(projectDir, shot.imagePath) : null;
+      if (!imgPath || !fs.existsSync(imgPath)) {
+        throw new Error('Cảnh này chưa có ảnh gốc để tạo chuyển động.');
+      }
+
+      updateProject(projectId, {
+        status: 'running',
+        error: null,
+        progress: {
+          step: 2,
+          label: `Đang tạo lại chuyển động Cảnh ${idx + 1}...`,
+          detail: 'Colab GPU đang render Wan2.1 + Wav2Lip (giữ nguyên ảnh gốc, 0 tốn token ảnh)',
+          percent: 40
+        }
+      });
+
+      const tag = `anim1_${Date.now() % 100000}`;
+      const rawName = `shot_${idx}_${tag}_raw.mp4`;
+      const clipName = `clip_${idx}_${tag}.mp4`;
+      const rawPath = path.join(projectDir, rawName);
+      const voicePath = shot.voicePath ? path.join(projectDir, shot.voicePath) : null;
+
+      try {
+        const res = await animateShotWithWorker({
+          serverUrl,
+          motionMode: settings.motionMode || 'auto',
+          motionQuality: settings.motionQuality || 'balanced',
+          style: project.style || 'drama',
+          shot,
+          imagePath: imgPath,
+          voicePath,
+          outputPath: rawPath
+        });
+        await normalizeVideoClip({
+          inputName: rawName,
+          outputName: clipName,
+          projectDir,
+          durationSec: shot.durationSec || 4,
+          impactFlash: project.style === 'action' || shot.sfx === 'hit'
+        });
+
+        const latest = getProject(projectId);
+        if (!latest) return;
+        const shots = [...(latest.shots || [])];
+        const lIdx = shots.findIndex((s) => s.id === shotId);
+        if (lIdx === -1) throw new Error('Không tìm thấy cảnh quay.');
+        shots[lIdx] = {
+          ...shots[lIdx],
+          clipPath: clipName,
+          motionApplied: true,
+          motionModeUsed: res?.modeUsed || 'both',
+          motionError: null,
+          needsRerender: false,
+          status: 'done'
+        };
+        project = updateProject(projectId, {
+          shots,
+          progress: {
+            step: 3,
+            label: `Đang ghép lại video với Cảnh ${idx + 1} mới...`,
+            detail: 'FFmpeg xuất bản hoàn chỉnh',
+            percent: 85
+          }
+        });
+      } finally {
+        try { if (fs.existsSync(rawPath)) fs.unlinkSync(rawPath); } catch { /* ignore */ }
+      }
+
+      const out = await assembleFinalVideo({
+        project,
+        projectDir,
+        subtitleBurnIn: settings.subtitleBurnIn,
+        bgmVolume: settings.bgmVolume,
+        sfxEnabled: settings.sfxEnabled,
+        xfadeEnabled: settings.xfadeEnabled !== false
+      });
+
+      updateProject(projectId, {
+        status: 'completed',
+        outputVideo: out.outputVideo,
+        outputSrt: out.outputSrt,
+        actualDuration: out.totalDuration,
+        progress: {
+          step: 3,
+          label: `Đã cập nhật chuyển động Cảnh ${idx + 1}!`,
+          detail: `Video 1080×1920 (${out.totalDuration}s) đã sẵn sàng`,
+          percent: 100
+        }
+      });
+    } catch (err) {
+      updateProject(projectId, {
+        status: 'error',
+        error: err.message || 'Lỗi khi tạo lại chuyển động cảnh.',
+        progress: {
+          step: 0,
+          label: 'Lỗi tạo lại chuyển động cảnh',
           detail: err.message || 'Lỗi không xác định',
           percent: 0
         }
