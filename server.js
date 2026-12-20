@@ -402,6 +402,7 @@ const server = http.createServer(async (req, res) => {
           ? body.speakerPosition
           : (s.speakerPosition || 'auto');
         const nextBeat = typeof body.narrativeBeat === 'string' ? body.narrativeBeat.trim() : s.narrativeBeat;
+        const nextMotionPrompt = typeof body.motionPrompt === 'string' ? body.motionPrompt.trim() : s.motionPrompt;
         const rawG = Number(body.motionGuidance);
         const nextGuidance = body.motionGuidance === '' || body.motionGuidance === null
           ? null
@@ -417,6 +418,7 @@ const server = http.createServer(async (req, res) => {
           emotion: nextEmotion,
           speakerPosition: nextPos,
           narrativeBeat: nextBeat,
+          motionPrompt: nextMotionPrompt,
           motionGuidance: nextGuidance,
           durationSec: nextDuration,
           needsRerender: Boolean(s.needsRerender || visualChanged),

@@ -68,7 +68,7 @@ ACTIVE_ACCELERATORS = _CACHE_STATE.get('accelerators', [])
 
 
 def _install_sage_sdpa():
-    """Gắn SageAttention với đúng chữ ký (query, key, value) của PyTorch SDPA; chạy an toàn cả khi hot-reload ô [2]."""
+    """Gắn SageAttention với smoke-test thực tế trên GPU trước khi bật (không bao giờ lỗi TypeError/layout)."""
     try:
         import torch.nn.functional as F
         from sageattention import sageattn
@@ -76,19 +76,50 @@ def _install_sage_sdpa():
         if _orig_sdpa is None:
             return False
         _CACHE_STATE['orig_sdpa'] = _orig_sdpa
+
+        def _call_orig(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kw):
+            if scale is not None:
+                kw['scale'] = scale
+            return _orig_sdpa(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, **kw)
+
         def _sage_sdpa(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, scale=None, **kw):
-            if attn_mask is None and dropout_p == 0.0 and query.is_cuda and query.dtype in (torch.float16, torch.bfloat16):
+            if (
+                attn_mask is None
+                and dropout_p == 0.0
+                and not kw
+                and query.is_cuda
+                and query.ndim == 4
+                and query.shape[-1] in (64, 96, 128)
+                and query.dtype in (torch.float16, torch.bfloat16)
+            ):
                 try:
-                    return sageattn(query, key, value, is_causal=is_causal)
+                    return sageattn(query, key, value, tensor_layout='HND', is_causal=is_causal, sm_scale=scale)
                 except Exception:
                     pass
-            return _orig_sdpa(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, **kw)
+            return _call_orig(query, key, value, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal, scale=scale, **kw)
+
+        # Smoke-test cả positional & keyword args ngay trên GPU trước khi ghi đè F.scaled_dot_product_attention
+        if torch.cuda.is_available():
+            _t = torch.zeros((1, 2, 16, 64), device='cuda', dtype=torch.bfloat16 if torch.cuda.is_bf16_supported() else torch.float16)
+            _ = _sage_sdpa(_t, _t, _t)
+            _ = _sage_sdpa(query=_t, key=_t, value=_t)
+            del _t
+
         _sage_sdpa.__drama_sage__ = True
         F.scaled_dot_product_attention = _sage_sdpa
         if 'sageattention' not in ACTIVE_ACCELERATORS:
             ACTIVE_ACCELERATORS.append('sageattention')
         return True
-    except Exception:
+    except Exception as e:
+        # Khôi phục sạch SDPA gốc của PyTorch nếu SageAttention không tương thích
+        try:
+            import torch.nn.functional as F
+            _orig = getattr(torch._C._nn, 'scaled_dot_product_attention', None)
+            if _orig is not None:
+                F.scaled_dot_product_attention = _orig
+        except Exception:
+            pass
+        print('ℹ️ Bỏ qua SageAttention, dùng Flash SDPA gốc ổn định:', e)
         return False
 
 # Chạy ngay khi import/reload để vá nóng luôn nếu ô [2] được chạy lại trên phiên đang mở
@@ -265,7 +296,8 @@ def run_i2v(
     neg = (
         'static image, frozen, still frame, stiff mannequin, dead eyes, blurry face, distorted face, '
         'melting face, distorted mouth, grotesque expression, sudden lunge toward camera, motion blur distortion, '
-        'warped eyes, deformed hands, extra limbs, low quality, flickering, watermark, text, subtitles'
+        'warped eyes, deformed hands, morphing hands, extra fingers, distorted fingers, appearing objects, extra limbs, '
+        'low quality, flickering, watermark, text, subtitles'
     )
     t_i2v = time.time()
     print(f'   [Wan2.1] {width}x{height} · {nf} frames · {st} steps · quality={quality} · cfg={guidance}')
@@ -350,11 +382,14 @@ def _probe_video_size(path: str):
 
 
 def run_targeted_lipsync(video_mp4: str, audio_path: str, face_info: dict, out_mp4: str, speaker_position: str = 'auto'):
-    """Cắt riêng vùng mặt người đang nói ở cảnh 2-3 người -> chạy Lip-Sync -> ghép mượt lại video gốc."""
+    """Đồng bộ khung hình video gốc (25fps, khớp độ dài thoại) -> cắt riêng mặt người nói -> Lip-Sync -> ghép viền mờ chuẩn 100% khung hình."""
     target = _pick_speaker_face(face_info, speaker_position)
     if not target or target['ratio'] < 0.11:
         raise RuntimeError('Không tìm thấy khuôn mặt người nói đủ rõ để crop.')
-    vid_w, vid_h = _probe_video_size(video_mp4)
+
+    # BẮT BUỘC đồng bộ độ dài & 25fps cho video toàn cảnh TRƯỚC khi crop để vùng mặt & thân người khớp từng frame (không bị lệch đầu/bóng đôi!)
+    sync_full, wav_path = _prepare_sync_inputs(video_mp4, audio_path)
+    vid_w, vid_h = _probe_video_size(sync_full)
     img_w = face_info.get('img_w') or vid_w
     img_h = face_info.get('img_h') or vid_h
     if vid_w < 64 or vid_h < 64 or img_w <= 0 or img_h <= 0:
@@ -399,11 +434,11 @@ def run_targeted_lipsync(video_mp4: str, audio_path: str, face_info: dict, out_m
     roi_lip = base + '_roi_lip.mp4'
     mask_png = base + '_feather_mask.png'
     subprocess.run(
-        ['ffmpeg', '-y', '-i', video_mp4, '-vf', f'crop={cw}:{ch}:{x1}:{y1}',
+        ['ffmpeg', '-y', '-i', sync_full, '-vf', f'crop={cw}:{ch}:{x1}:{y1}',
          '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-an', roi_in],
         capture_output=True, check=True, timeout=60
     )
-    engine = run_lipsync(roi_in, audio_path, roi_lip)
+    engine = run_lipsync(roi_in, wav_path, roi_lip, already_synced=True)
 
     # Tạo mặt nạ viền mờ (feather 14px) bằng numpy + GaussianBlur để xóa hoàn toàn vết ghép khung hình
     border = max(8, min(16, min(cw, ch) // 10))
@@ -413,9 +448,9 @@ def run_targeted_lipsync(video_mp4: str, audio_path: str, face_info: dict, out_m
     mask = cv2.GaussianBlur(mask, (k, k), 0)
     cv2.imwrite(mask_png, mask)
 
-    # Ghép vùng miệng đã nhép với viền mờ alpha lên khung hình gốc Wan2.1
+    # Ghép vùng miệng đã nhép với viền mờ alpha lên đúng sync_full (cùng 25fps & cùng độ dài, không lệch frame!)
     subprocess.run(
-        ['ffmpeg', '-y', '-i', video_mp4, '-i', roi_lip, '-loop', '1', '-i', mask_png,
+        ['ffmpeg', '-y', '-i', sync_full, '-i', roi_lip, '-loop', '1', '-i', mask_png,
          '-filter_complex',
          f'[1:v]scale={cw}:{ch},format=rgba[lip];[2:v]scale={cw}:{ch},format=gray[m];[lip][m]alphamerge[lip_a];[0:v][lip_a]overlay={x1}:{y1}:shortest=1[vout]',
          '-map', '[vout]', '-map', '1:a?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18',
@@ -505,24 +540,29 @@ fi
 
 
 def _prepare_sync_inputs(face_path: str, audio_path: str):
-    wav_path = audio_path.rsplit('.', 1)[0] + '_16k.wav'
-    subprocess.run(['ffmpeg', '-y', '-i', audio_path, '-ar', '16000', '-ac', '1', wav_path], capture_output=True, check=True)
+    if audio_path.lower().endswith('_16k.wav') and os.path.exists(audio_path):
+        wav_path = audio_path
+    else:
+        wav_path = audio_path.rsplit('.', 1)[0] + '_16k.wav'
+        subprocess.run(['ffmpeg', '-y', '-i', audio_path, '-ar', '16000', '-ac', '1', wav_path], capture_output=True, check=True)
     sync_face = face_path
     if face_path.lower().endswith('.mp4'):
         v_dur = _probe_dur(face_path)
         a_dur = _probe_dur(wav_path)
+        sync_face = face_path.rsplit('.', 1)[0] + '_synced.mp4'
+        vf = []
         if v_dur > 0.3 and a_dur > v_dur + 0.08:
-            sync_face = face_path.rsplit('.', 1)[0] + '_synced.mp4'
             stretch = min(1.38, a_dur / v_dur)
-            vf = [f'setpts={stretch:.4f}*PTS']
+            vf.append(f'setpts={stretch:.4f}*PTS')
             if v_dur * stretch < a_dur:
                 vf.append(f'tpad=stop_mode=clone:stop_duration={(a_dur - v_dur * stretch + 0.12):.3f}')
-            vf.append('fps=25')
-            subprocess.run(
-                ['ffmpeg', '-y', '-i', face_path, '-vf', ','.join(vf), '-t', f'{a_dur + 0.08:.3f}',
-                 '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-an', sync_face],
-                capture_output=True, check=True
-            )
+        vf.append('fps=25')
+        target_t = max(v_dur, a_dur + 0.08) if a_dur > 0.2 else max(v_dur, 1.5)
+        subprocess.run(
+            ['ffmpeg', '-y', '-i', face_path, '-vf', ','.join(vf), '-t', f'{target_t:.3f}',
+             '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-an', sync_face],
+            capture_output=True, check=True
+        )
     return sync_face, wav_path
 
 
@@ -693,6 +733,13 @@ def run_musetalk(sync_face: str, wav_path: str, out_mp4: str):
 def run_wav2lip(sync_face: str, wav_path: str, out_mp4: str):
     os.makedirs('/content/temp', exist_ok=True)
     os.makedirs('/content/Wav2Lip/temp', exist_ok=True)
+    s3fd_path = '/content/Wav2Lip/face_detection/detection/sfd/s3fd.pth'
+    if not os.path.exists(s3fd_path) or os.path.getsize(s3fd_path) < 100000:
+        os.makedirs(os.path.dirname(s3fd_path), exist_ok=True)
+        subprocess.run(
+            ['wget', '-q', 'https://huggingface.co/camenduru/Wav2Lip/resolve/main/face_detection/detection/sfd/s3fd.pth', '-O', s3fd_path],
+            capture_output=True, timeout=90
+        )
     raw_lip = out_mp4.rsplit('.', 1)[0] + '_rawlip.mp4'
     cmd = [
         'python3', '/content/Wav2Lip/inference.py',
@@ -718,8 +765,11 @@ def run_wav2lip(sync_face: str, wav_path: str, out_mp4: str):
         os.replace(raw_lip, out_mp4)
 
 
-def run_lipsync(face_path: str, audio_path: str, out_mp4: str):
-    sync_face, wav_path = _prepare_sync_inputs(face_path, audio_path)
+def run_lipsync(face_path: str, audio_path: str, out_mp4: str, already_synced: bool = False):
+    if already_synced:
+        sync_face, wav_path = face_path, audio_path
+    else:
+        sync_face, wav_path = _prepare_sync_inputs(face_path, audio_path)
     # Ưu tiên MuseTalk v1.5 trên A100/L4 (nhép miệng & răng sắc nét kể cả khi nghiêng mặt), tự fallback Wav2Lip nếu chưa cài/lỗi
     if _has_musetalk():
         try:
@@ -986,13 +1036,31 @@ def start_server_and_tunnel(port: int = 7860, ngrok_token: str = '', ngrok_domai
         get_i2v_pipe()
 
     # Tắt server uvicorn cũ (nếu vừa chạy lại ô [2] để cập nhật code) để tránh lỗi Address already in use
+    import socket
+    def _is_port_busy(p: int) -> bool:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            return s.connect_ex(('127.0.0.1', p)) == 0
+
     old_srv = _CACHE_STATE.get('uvicorn_server')
     if old_srv is not None:
         try:
             old_srv.should_exit = True
-            time.sleep(1.5)
+            for _ in range(20):
+                if not _is_port_busy(port):
+                    break
+                time.sleep(0.25)
         except Exception:
             pass
+
+    reused_port = True
+    if _is_port_busy(port):
+        # Nếu cổng cũ bị thread uvicorn cũ không tắt được giữ, tự chuyển sang cổng trống tiếp theo + mở tunnel mới
+        reused_port = False
+        for cand in range(port + 2, port + 20):
+            if not _is_port_busy(cand):
+                port = cand
+                break
+        print(f'ℹ️ Cổng cũ đang bận -> tự động chuyển FastAPI Worker sang cổng mới {port}')
 
     cfg = uvicorn.Config(app, host='127.0.0.1', port=port, log_level='warning')
     srv = uvicorn.Server(cfg)
@@ -1001,10 +1069,10 @@ def start_server_and_tunnel(port: int = 7860, ngrok_token: str = '', ngrok_domai
     time.sleep(2)
     print(f'✅ FastAPI Worker mới nhất đang chạy tại http://127.0.0.1:{port}')
 
-    # Giữ nguyên đường hầm Cloudflare/Ngrok cũ nếu vẫn đang sống -> không cần copy/dán lại link khi update code!
+    # Giữ nguyên đường hầm Cloudflare/Ngrok cũ nếu vẫn đang sống trên cùng cổng -> không cần copy/dán lại link khi update code!
     existing_url = _CACHE_STATE.get('public_url')
     cf_proc = _CACHE_STATE.get('cf_proc')
-    if existing_url and (ngrok_token or (cf_proc is not None and cf_proc.poll() is None)):
+    if reused_port and existing_url and (ngrok_token or (cf_proc is not None and cf_proc.poll() is None)):
         print('=' * 62)
         print('🔗 GIỮ NGUYÊN LINK CŨ (không cần dán lại vào AI Drama Studio):')
         print('   ' + existing_url)

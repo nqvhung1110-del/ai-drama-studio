@@ -655,6 +655,7 @@ function openShotModal(shotId) {
   $('#shotModalTitle').textContent = `Chỉnh sửa Cảnh ${s.orderIndex + 1}`;
   $('#editShotSub').value = s.subtitleText || '';
   $('#editShotBeat').value = s.narrativeBeat || '';
+  $('#editShotMotionPrompt').value = s.motionPrompt || '';
   $('#editShotPos').value = s.speakerPosition || 'auto';
   $('#editShotEmotion').value = s.emotion || 'calm';
   $('#editShotMotion').value = s.motionEffect || 'zoom_in';
@@ -705,6 +706,7 @@ async function saveShotEdit(e) {
       body: JSON.stringify({
         subtitleText: $('#editShotSub').value,
         narrativeBeat: $('#editShotBeat').value,
+        motionPrompt: $('#editShotMotionPrompt').value,
         speakerPosition: $('#editShotPos').value,
         emotion: $('#editShotEmotion').value,
         motionEffect: $('#editShotMotion').value,

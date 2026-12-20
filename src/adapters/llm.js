@@ -52,8 +52,8 @@ Người dùng sẽ chỉ đưa ra ý tưởng ĐẠI KHÁI. Nhiệm vụ của 
       "characterIndices": [0, 1],
       "narrativeBeat": "Mô tả tiểu thuyết ngắn bằng tiếng Việt (1-2 câu): tả hành động vật lý, vi biểu cảm, ánh mắt, thế cờ quyền lực giữa các nhân vật (Show, don't tell)",
       "visualPrompt": "Prompt hình ảnh điện ảnh dọc 9:16 bằng tiếng Anh, giữ đúng sceneSetting, ghi RÕ vị trí trái/phải/giữa của người nói khớp với speakerPosition, tư thế mở đầu, ánh mắt, khung hình dọc không cắt mất đầu/mặt",
-      "actionBeat": "Chuỗi động tác vật lý cụ thể nhân vật thực hiện khớp từng nhịp câu thoại bằng tiếng Anh (vd: leans forward slowly, taps silver watch, raises chin coldly while glaring)",
-      "motionPrompt": "Mô tả CHỈ HÀNH ĐỘNG & DIỄN XUẤT bằng tiếng Anh (<= 32 từ) cho Wan2.1 I2V: cử chỉ tay/đầu, vi biểu cảm mắt/mày, mở miệng nói rõ ràng, phản ứng cơ thể của người đứng nghe và chuyển động camera êm",
+      "actionBeat": "Chuỗi động tác vật lý cụ thể bằng tiếng Anh CHỈ dùng cử chỉ cơ thể hoặc đạo cụ ĐÃ CẦM SẴN trong visualPrompt (vd: crosses arms coldly, points finger sharply, raises chin while glaring)",
+      "motionPrompt": "Mô tả CHỈ HÀNH ĐỘNG & DIỄN XUẤT bằng tiếng Anh (<= 32 từ) cho Wan2.1 I2V: cử chỉ tay/đầu tự nhiên, vi biểu cảm mắt/mày, mở miệng nói rõ ràng, phản ứng của người nghe, camera êm (TUYỆT ĐỐI KHÔNG tự mọc thêm đồ vật mới không có trong visualPrompt)",
       "dialogueText": "Câu thoại sắc bén có tầng nghĩa (${langLabel}), cấm thoại giải thích hộ",
       "subtitleText": "Phụ đề tiếng Việt ngắn gọn, tự nhiên, <= 14 từ"
     }
@@ -65,7 +65,8 @@ Người dùng sẽ chỉ đưa ra ý tưởng ĐẠI KHÁI. Nhiệm vụ của 
 2. Tả hiện trường, cấm giải nghĩa (Show, don't tell): Truyền tải áp lực và tâm lý thuần túy qua hành động vật lý, thần thái, khoảng cách đứng, vi phản xạ (siết tay, nheo mắt, nghiêng cằm, im lặng 1 nhịp) — tuyệt đối không viết lời giải thích cảm xúc.
 3. Đối thoại có tầng nghĩa, cấm NPC thuyết minh: Nhân vật chỉ nói đúng thứ phục vụ lợi ích/tâm cơ thật — biết giấu bài, nói nửa vời hoặc phản đòn lạnh lùng; cấm tự giải thích lai lịch hay thoại làm màu rập khuôn.
 4. Khóa vị trí người nói (speakerPosition): Nếu trong cảnh có 2-3 người, BẮT BUỘC đặt người nói rõ ràng ở bên trái ("left"), bên phải ("right") hoặc chính giữa tiền cảnh ("center") khớp 100% với visualPrompt để AI nhép miệng khóa đúng mặt người nói.
-5. Cấu trúc phim ngắn:
+5. Chống morph bàn tay & đạo cụ cho Wan2.1: Mọi đạo cụ (nhẫn, còng tay, điện thoại, ly rượu, tập hồ sơ...) nếu xuất hiện trong actionBeat/motionPrompt thì BẮT BUỘC đã phải nằm sẵn trên tay nhân vật trong visualPrompt; nếu không, chỉ dùng động tác cơ thể sạch (khoanh tay, chỉ tay, quay đầu, nâng cằm, bước tới, nheo mắt, nhếch môi).
+6. Cấu trúc phim ngắn:
    - Thể loại: ${style}. Số cảnh: đúng ${shotCount} cảnh liên mạch trong cùng 1 sceneSetting.
    - Tạo 2-3 nhân vật trưởng thành hư cấu (25+) có ngoại hình & trang phục tương phản rõ.
    - Cảnh 1 mở hook xung đột ngay trong 2 giây đầu; cảnh cuối khép lại sắc bén tại một biến số mới hoặc cú lật kèo còn bỏ ngỏ (cliffhanger), KHÔNG tóm tắt hay triết lý kết bài.`;

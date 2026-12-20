@@ -350,18 +350,23 @@ export async function normalizeVideoClip({ inputName, outputName, projectDir, du
   const withAudio = await hasAudioStream(fullIn);
   const actualDur = await getMediaDuration(fullIn);
 
-  // Nếu clip từ Colab/I2V (vd 4.56s) ngắn hơn thời lượng câu thoại (vd 6.2s),
-  // tự giãn mượt (tối đa 1.4x) + giữ khung cuối nếu còn thiếu để xfade KHÔNG bao giờ cắt cụt phim!
+  // Nếu clip từ Colab/I2V ngắn hơn thời lượng câu thoại:
+  // - Khi đã có audio (Lip-Sync đã khớp từng chữ): TUYỆT ĐỐI KHÔNG dùng setpts giãn thời gian kẻo lệch miệng khỏi tiếng — chỉ tpad nhẹ đoạn nghỉ cuối!
+  // - Khi chưa có audio (clip hành động/câm): tự giãn mượt tối đa 1.4x + tpad để xfade không cắt cụt phim.
   const filters = ['scale=1080:1920:force_original_aspect_ratio=increase', 'crop=1080:1920', 'setsar=1'];
   if (actualDur > 0.2 && actualDur < dur - 0.05) {
-    const ratio = dur / actualDur;
-    const stretch = Math.min(1.4, ratio);
-    if (stretch > 1.01) {
-      filters.push(`setpts=${stretch.toFixed(4)}*PTS`);
-    }
-    const stretchedDur = actualDur * stretch;
-    if (stretchedDur < dur - 0.02) {
-      filters.push(`tpad=stop_mode=clone:stop_duration=${(dur - stretchedDur + 0.1).toFixed(3)}`);
+    if (withAudio) {
+      filters.push(`tpad=stop_mode=clone:stop_duration=${(dur - actualDur + 0.1).toFixed(3)}`);
+    } else {
+      const ratio = dur / actualDur;
+      const stretch = Math.min(1.4, ratio);
+      if (stretch > 1.01) {
+        filters.push(`setpts=${stretch.toFixed(4)}*PTS`);
+      }
+      const stretchedDur = actualDur * stretch;
+      if (stretchedDur < dur - 0.02) {
+        filters.push(`tpad=stop_mode=clone:stop_duration=${(dur - stretchedDur + 0.1).toFixed(3)}`);
+      }
     }
   }
   // Sharpen + chỉnh màu điện ảnh nhẹ giúp clip từ Wan2.1 upscale lên 1080x1920 sắc nét hơn
