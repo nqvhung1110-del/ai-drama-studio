@@ -128,7 +128,7 @@ Người dùng sẽ gửi 1 đoạn TÂM Ý / Ý TƯỞNG. Nhiệm vụ của b�
    - Kết cảnh cuối sắc bén tại một hành động đang mở hoặc cú lật kèo còn dư âm, KHÔNG viết đoạn tóm tắt hay triết lý kết bài.`;
 }
 
-function normalizeStoryboard(raw, { idea, style, duration, dialogueLang, lockedCharacters = [] }) {
+export function normalizeStoryboard(raw, { idea, style, duration, dialogueLang, lockedCharacters = [] }) {
   const palette = getStylePalette(style);
   const VALID_VOICE_ROLES = ['lead_male', 'lead_female', 'deep_male', 'young_female'];
   const hasLocked = Array.isArray(lockedCharacters) && lockedCharacters.length > 0;

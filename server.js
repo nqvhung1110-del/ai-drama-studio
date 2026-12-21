@@ -25,7 +25,7 @@ import {
 import { checkFfmpegAvailable, normalizeVideoClip, mergeEpisodes } from './src/media/ffmpeg.js';
 import { checkComfyuiHealth, checkForgeHealth, renderForgeTestImage } from './src/adapters/media.js';
 import { checkMotionServerHealth, pickShotMotionMode, buildMotionPrompt, resolveMotionPreset } from './src/adapters/lipsync.js';
-import { translateShotDirectionVi } from './src/adapters/llm.js';
+import { translateShotDirectionVi, normalizeStoryboard } from './src/adapters/llm.js';
 import { bridgeStatus, pollJob, pingBridge, completeJob, failJob } from './src/adapters/bridge.js';
 import { startAutoPilot, startResumeProject, startRerollShot, startReassemble, startAnimateExistingProject, startAnimateSingleShot, isProjectRunning } from './src/pipeline.js';
 
@@ -511,6 +511,127 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         partIndex: built.partIndex,
         totalParts: built.totalParts,
+        project: enrichProject(project),
+        studioUrl: `http://localhost:${PORT}/?project=${encodeURIComponent(project.id)}`
+      });
+    }
+
+    // Import pre-built storyboard JSON directly from Story Writing App (nhập-vai-11.2) — skips Step 1 LLM completely!
+    if (pathname === '/api/import-storyboard' && method === 'POST') {
+      const body = await readBody(req, 12 * 1024 * 1024);
+      const rawSb = body?.storyboard;
+      if (!rawSb || typeof rawSb !== 'object' || !Array.isArray(rawSb.shots) || rawSb.shots.length === 0) {
+        return sendJson(res, 400, { error: 'Thiếu dữ liệu storyboard hợp lệ (cần mảng shots không rỗng).' });
+      }
+      const settings = getSettings();
+      const duration = [0, 15, 20, 30, 45, 60, 90].includes(Number(body?.duration)) ? Number(body.duration) : 0;
+      const style = ['drama', 'action', 'horror', 'romance'].includes(body?.style) ? body.style : 'drama';
+      const dialogueLang = body?.dialogueLang === 'en' ? 'en' : 'vi';
+      const mode = ['mock', 'api', 'comfyui'].includes(body?.mode)
+        ? body.mode
+        : (settings.mode === 'mock' ? 'api' : settings.mode);
+      const visualPreset = ['donghua', 'kdrama', 'anime', 'custom'].includes(String(body?.visualPreset || '').toLowerCase())
+        ? String(body.visualPreset).toLowerCase()
+        : (settings.stylePreset || 'donghua');
+      const partIndex = Number.isInteger(Number(body?.partIndex)) ? Number(body.partIndex) : 0;
+      const totalParts = Math.max(1, Number(body?.totalParts) || 1);
+      const ideaText = String(body?.idea || rawSb.logline || rawSb.title || 'Kịch bản nhập từ Web Viết Truyện').trim();
+
+      const newId = crypto.randomUUID();
+      let lockedChars = [];
+      let inheritedSeed = undefined;
+      let previousLogline = '';
+      if (body?.parentProjectId) {
+        const parentProj = getProject(String(body.parentProjectId));
+        if (parentProj && Array.isArray(parentProj.characters) && parentProj.characters.length > 0) {
+          const prevDir = path.join(STORAGE_DIR, parentProj.id);
+          const nextDir = path.join(STORAGE_DIR, newId);
+          fs.mkdirSync(nextDir, { recursive: true });
+          lockedChars = parentProj.characters.map((c) => {
+            let avatarPath = null;
+            if (c.avatarPath && fs.existsSync(path.join(prevDir, c.avatarPath))) {
+              fs.copyFileSync(path.join(prevDir, c.avatarPath), path.join(nextDir, c.avatarPath));
+              avatarPath = c.avatarPath;
+            }
+            return { ...c, avatarPath };
+          });
+          if (Number.isInteger(parentProj.baseSeed)) inheritedSeed = parentProj.baseSeed;
+          previousLogline = parentProj.logline || '';
+        }
+      }
+
+      const normalized = normalizeStoryboard(rawSb, {
+        idea: ideaText,
+        style,
+        duration,
+        dialogueLang,
+        lockedCharacters: lockedChars
+      });
+
+      // Preserve inherited avatarPath on locked characters
+      const finalChars = normalized.characters.map((c, idx) => ({
+        ...c,
+        avatarPath: (lockedChars[idx] && lockedChars[idx].avatarPath) || c.avatarPath || null
+      }));
+
+      const rawTitle = String(body?.title || normalized.title || 'Tập phim mới').trim();
+      const finalTitle = totalParts > 1 && !rawTitle.includes(`Phần ${partIndex + 1}`)
+        ? `${rawTitle} (Phần ${partIndex + 1}/${totalParts})`
+        : rawTitle;
+
+      const reviewFirst = body?.reviewBeforeRender !== undefined
+        ? Boolean(body.reviewBeforeRender)
+        : Boolean(settings.reviewScriptFirst);
+
+      const baseSeed = inheritedSeed || (100000000 + Math.floor(Math.random() * 1900000000));
+
+      const project = saveProject({
+        id: newId,
+        title: finalTitle,
+        logline: normalized.logline || '',
+        idea: ideaText,
+        style,
+        visualPreset,
+        duration,
+        dialogueLang,
+        mode,
+        baseSeed,
+        ...(lockedChars.length > 0 ? { lockedCharacters: lockedChars, previousLogline } : {}),
+        status: reviewFirst && mode !== 'mock' ? 'review_script' : 'queued',
+        error: null,
+        characters: finalChars,
+        shots: normalized.shots,
+        outputVideo: null,
+        outputSrt: null,
+        actualDuration: 0,
+        progress: reviewFirst && mode !== 'mock'
+          ? {
+              step: 1,
+              label: totalParts > 1
+                ? `Đã nhận kịch bản Phần ${partIndex + 1}/${totalParts} từ Nhập Vai — Chờ duyệt`
+                : 'Đã nhận kịch bản từ Nhập Vai — Chờ duyệt',
+              detail: `${normalized.shots.length} cảnh · ${finalChars.length} nhân vật. Xem/sửa thoại rồi bấm "Duyệt xong → Vẽ & Dựng phim"`,
+              percent: 28
+            }
+          : {
+              step: 2,
+              label: 'Đã nhận kịch bản từ Nhập Vai — Bắt đầu vẽ ảnh...',
+              detail: `${normalized.shots.length} cảnh · Bỏ qua bước gọi AI viết kịch bản`,
+              percent: 28
+            }
+      });
+
+      if (!(reviewFirst && mode !== 'mock')) {
+        startResumeProject(project.id);
+      }
+
+      return sendJson(res, 201, {
+        ok: true,
+        projectId: project.id,
+        partIndex,
+        totalParts,
+        shotCount: project.shots.length,
+        characters: project.characters,
         project: enrichProject(project),
         studioUrl: `http://localhost:${PORT}/?project=${encodeURIComponent(project.id)}`
       });
