@@ -171,13 +171,20 @@ async function getForgeCapabilities(baseUrl, { force = false } = {}) {
     }
   };
 
-  const [scripts, cnModels, cnModules, sdModels, options, upscalers] = await Promise.all([
+  if (force) {
+    try {
+      await fetch(`${baseUrl}/sdapi/v1/refresh-loras`, { method: 'POST', signal: AbortSignal.timeout(3000) });
+    } catch { /* ignore */ }
+  }
+
+  const [scripts, cnModels, cnModules, sdModels, options, upscalers, loras] = await Promise.all([
     fetchJson('/sdapi/v1/scripts'),
     fetchJson('/controlnet/model_list'),
     fetchJson('/controlnet/module_list'),
     fetchJson('/sdapi/v1/sd-models'),
     fetchJson('/sdapi/v1/options'),
-    fetchJson('/sdapi/v1/upscalers')
+    fetchJson('/sdapi/v1/upscalers'),
+    fetchJson('/sdapi/v1/loras')
   ]);
 
   const txtScripts = (scripts?.txt2img || []).map((s) => String(s || '').toLowerCase());
@@ -193,12 +200,13 @@ async function getForgeCapabilities(baseUrl, { force = false } = {}) {
 
   const moduleList = Array.isArray(cnModules?.module_list) ? cnModules.module_list : [];
   const ipFaceModule =
+    moduleList.find((m) => /^CLIP-ViT-H \(IPAdapter\)$/i.test(m)) ||
+    moduleList.find((m) => /^InsightFace\+CLIP-H \(IPAdapter\)$/i.test(m)) ||
+    moduleList.find((m) => /clip.*vit.*h.*ip-?adapter/i.test(m)) ||
     moduleList.find((m) => /^ip-adapter_clip_sdxl_plus_vith$/i.test(m)) ||
-    moduleList.find((m) => /ip-adapter.*sdxl.*plus.*vith/i.test(m)) ||
-    moduleList.find((m) => /^ip-adapter-auto$/i.test(m)) ||
-    moduleList.find((m) => /ip-adapter.*clip.*vith/i.test(m)) ||
-    moduleList.find((m) => /ip-adapter/i.test(m)) ||
-    'ip-adapter-auto';
+    moduleList.find((m) => /ip-?adapter.*sdxl.*plus.*vith/i.test(m)) ||
+    moduleList.find((m) => /ip-?adapter/i.test(m)) ||
+    null;
 
   const checkpointRecords = Array.isArray(sdModels)
     ? sdModels.map((m) => ({ name: m.model_name || '', title: m.title || m.model_name || '' })).filter((m) => m.title)
@@ -214,6 +222,12 @@ async function getForgeCapabilities(baseUrl, { force = false } = {}) {
     upscalerNames.find((u) => /^latent$/i.test(u)) ||
     'Latent';
 
+  const loraNames = Array.isArray(loras) ? loras.map((l) => l.name || l.alias).filter(Boolean) : [];
+  const realismLora =
+    loraNames.find((n) => /photorealistic[-_ ]?slider/i.test(n)) ||
+    loraNames.find((n) => /real[-_ ]?skin|amateur.*photo|touch.*realism|add[-_ ]?detail[-_ ]?xl/i.test(n)) ||
+    null;
+
   const data = {
     hasAdetailer,
     hasControlnet,
@@ -222,6 +236,7 @@ async function getForgeCapabilities(baseUrl, { force = false } = {}) {
     checkpoints,
     checkpointRecords,
     bestUpscaler,
+    realismLora,
     currentCheckpoint: options?.sd_model_checkpoint || ''
   };
   forgeCapsCache.set(baseUrl, { at: Date.now(), data });
@@ -257,19 +272,22 @@ export async function checkForgeHealth(url) {
       currentCheckpoint: caps.currentCheckpoint,
       checkpoints: caps.checkpoints,
       bestUpscaler: caps.bestUpscaler,
+      realismLora: caps.realismLora,
       hasAdetailer: caps.hasAdetailer,
-      hasIpAdapterFace: Boolean(caps.hasControlnet && caps.ipFaceModel),
-      ipFaceModel: caps.ipFaceModel
+      hasIpAdapterFace: Boolean(caps.hasControlnet && caps.ipFaceModel && caps.ipFaceModule),
+      ipFaceModel: caps.ipFaceModel,
+      ipFaceModule: caps.ipFaceModule
     };
   } catch (err) {
     return { reachable: false, error: err.message };
   }
 }
 
-function isCloseupShot({ isPortrait = false, cameraType = '', speakerPosition = '', refCount = 0 }) {
+function isCloseupShot({ isPortrait = false, cameraType = '', speakerPosition = '', refCount = 0, useDmd2 = false }) {
   if (isPortrait) return true;
   if (/close|extreme|portrait|cận|chân dung/i.test(String(cameraType || ''))) return true;
-  if (speakerPosition === 'center' && refCount <= 1) return true;
+  // Khi đang chạy 18 steps chuẩn (tắt DMD2), chỉ bật Hires.Fix ở cảnh cận thật sự để RTX 3050 4GB luôn xong trước Colab (0 giây chờ!)
+  if (useDmd2 && speakerPosition === 'center' && refCount <= 1) return true;
   return false;
 }
 
@@ -353,6 +371,7 @@ function buildForgePayload({
   settings,
   caps,
   visualProfile = null,
+  style = 'drama',
   refImages = [],
   outfitLock = '',
   prevImageBase64 = null,
@@ -368,8 +387,12 @@ function buildForgePayload({
 }) {
   const profile = visualProfile || resolveVisualProfile({ settings });
   const useDmd2 = settings.forgeUseDmd2 !== false;
-  // DMD2 chuẩn: weight 0.85, 6 steps, CFG 1.2 (chạy 8 steps CFG 1.8 sẽ bị quá tay gây méo mặt/dị tật!)
-  const loraTag = useDmd2 ? ' <lora:dmd2_sdxl_4step_lora:0.85>' : '';
+  // DMD2 chuẩn: weight 0.85, 6 steps, CFG 1.2 (tắt DMD2 = 18 steps DPM++ 2M Karras CFG 4.5 cho ảnh thật 35mm không nhựa!)
+  const dmd2Tag = useDmd2 ? ' <lora:dmd2_sdxl_4step_lora:0.85>' : '';
+  const realismLoraTag = (profile.preset === 'kdrama' && caps.realismLora)
+    ? ` <lora:${caps.realismLora}:0.45>`
+    : '';
+  const loraTag = `${dmd2Tag}${realismLoraTag}`;
 
   // Neo số lượng nhân vật ngay token đầu tiên để trị triệt để bệnh "3 đầu / nhân bản người" của SDXL!
   const countAnchor = isPortrait || refImages.length <= 1
@@ -381,8 +404,12 @@ function buildForgePayload({
   const cleanBody = cleanPositivePromptForSdxl(prompt);
   const cleanStyle = cleanPositivePromptForSdxl(profile.stylePrompt || settings.imageStyle || '');
   const depthBoost = inferForgeEnvironmentBoost(cleanBody, isPortrait);
+  const isCombatShot = style === 'action' && !isPortrait && /(?:fight|punch|kick|dodge|strike|attack|chase|tackle|throw|block|combat|đánh|đấm|né|quật|đuổi)/i.test(cleanBody);
+  const combatBoost = isCombatShot
+    ? ', dynamic mid-motion combat pose, authentic weight transfer, kinetic body lean, tense physical confrontation, subtle natural motion blur on strike'
+    : '';
   const qualityPart = profile.qualityTags || 'masterpiece, best quality, ultra detailed, sharp focus, cinematic lighting';
-  const fullPrompt = `${countAnchor}${outfitAnchor}, ${cleanBody}${cleanStyle ? `, ${cleanStyle}` : ''}, ${depthBoost}, ${qualityPart}${loraTag}`;
+  const fullPrompt = `${countAnchor}${outfitAnchor}, ${cleanBody}${combatBoost}${cleanStyle ? `, ${cleanStyle}` : ''}, ${depthBoost}, ${qualityPart}${loraTag}`;
   const negativePrompt =
     profile.negativePrompt ||
     'multiple heads, extra head, two heads, stacked bodies, split screen, collage, duplicate person, clone, fused bodies, extra limbs, extra arms, extra legs, mutated hands, polydactyly, 6 fingers, extra fingers, missing fingers, fused fingers, bad hands, long neck, asymmetrical eyes, cross-eyed, deformed face, uncanny valley, bad anatomy, lowres, worst quality, low quality, blurry, watermark, text, logo, signature, jpeg artifacts';
@@ -392,7 +419,7 @@ function buildForgePayload({
     tier === 1 &&
     !useImg2Img &&
     settings.forgeHiresCloseup !== false &&
-    isCloseupShot({ isPortrait, cameraType, speakerPosition, refCount: refImages.length });
+    isCloseupShot({ isPortrait, cameraType, speakerPosition, refCount: refImages.length, useDmd2 });
 
   const alwayson_scripts = {};
 
@@ -402,12 +429,14 @@ function buildForgePayload({
     const emoFaceTag = EMOTION_FACE_AD[String(emotion || '').toLowerCase()] || '';
     const baseFacePrompt = profile.preset === 'anime'
       ? 'detailed anime face, symmetrical expressive eyes, clean linework, natural mouth'
-      : 'detailed realistic face, symmetrical clear eyes, natural skin texture, clean lips';
+      : 'authentic real human face, natural skin pores, subtle imperfections, candid 35mm film grain, realistic eyes, unretouched';
     const adSlots = [
       {
         ad_model: 'face_yolov8n.pt',
         ad_prompt: emoFaceTag ? `${baseFacePrompt}, ${emoFaceTag}` : baseFacePrompt,
-        ad_negative_prompt: 'blurry, asymmetrical eyes, cross-eyed, deformed face, double face, bad teeth, low quality',
+        ad_negative_prompt: profile.preset === 'anime'
+          ? 'blurry, asymmetrical eyes, cross-eyed, deformed face, double face, bad teeth, low quality'
+          : 'plastic skin, waxy face, airbrushed, smooth skin, 3d render, doll face, glossy, blurry, asymmetrical eyes, cross-eyed, deformed face, bad teeth',
         ad_confidence: 0.3,
         ad_dilate_erode: 4,
         ad_mask_blur: 4,
@@ -443,14 +472,15 @@ function buildForgePayload({
     };
   }
 
-  if (tier <= 2 && settings.forgeEnableIpAdapter !== false && refImages.length > 0 && caps.hasControlnet && caps.ipFaceModel) {
+  if (tier <= 2 && settings.forgeEnableIpAdapter !== false && refImages.length > 0 && caps.hasControlnet && caps.ipFaceModel && caps.ipFaceModule) {
     const rawWeight = Number(settings.forgeIpAdapterWeight);
     const weight = Number.isFinite(rawWeight) ? Math.min(0.95, Math.max(0.25, rawWeight)) : 0.65;
     const useDual = tier === 1 && settings.forgeDualIpAdapter !== false && refImages.length >= 2;
     const baseUnit = {
       enabled: true,
-      module: caps.ipFaceModule || 'ip-adapter-auto',
+      module: caps.ipFaceModule,
       model: caps.ipFaceModel,
+      processor_res: 512,
       resize_mode: 'Crop and Resize',
       control_mode: 'Balanced',
       hr_option: 'Low res only', // Giảm gần 1/2 VRAM đỉnh khi bật Hires.Fix trên RTX 3050 4GB!
@@ -497,13 +527,13 @@ function buildForgePayload({
   // 768x1216 là bucket chuẩn SDXL (~9:14) trị triệt để lỗi "xếp chồng 2-3 đầu theo chiều dọc" của 768x1344!
   const width = tier === 1 ? 768 : 704;
   const height = tier === 1 ? 1216 : 1152;
-  const qualityCfg = profile.preset === 'anime' ? 6.0 : 5.0;
+  const qualityCfg = profile.preset === 'anime' ? 6.0 : 4.5;
   const payload = {
     prompt: fullPrompt,
     negative_prompt: negativePrompt,
     width,
     height,
-    steps: useDmd2 ? 6 : 22,
+    steps: useDmd2 ? 6 : 18,
     cfg_scale: useDmd2 ? 1.2 : qualityCfg,
     sampler_name: useDmd2 ? 'LCM' : 'DPM++ 2M',
     scheduler: useDmd2 ? 'Exponential' : 'Karras',
@@ -563,6 +593,7 @@ async function forgeGenerateImage(args) {
       outputPath,
       settings,
       visualProfile = null,
+      style = 'drama',
       refImages = [],
       outfitLock = '',
       prevImagePath = null,
@@ -617,6 +648,7 @@ async function forgeGenerateImage(args) {
         settings,
         caps,
         visualProfile,
+        style,
         refImages,
         outfitLock,
         prevImageBase64: tier === 1 ? prevImageBase64 : null,
@@ -935,6 +967,7 @@ export async function generateShotMedia({
       outputPath: imgPath,
       settings,
       visualProfile,
+      style,
       refImages,
       outfitLock,
       prevImagePath: prevFull,

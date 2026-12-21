@@ -63,6 +63,14 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
   activeJobs.add(projectId);
 
   (async () => {
+    let pendingMotionTask = null;
+    let pipelineAborted = false;
+    const flushPendingMotion = async () => {
+      if (!pendingMotionTask) return;
+      const task = pendingMotionTask;
+      pendingMotionTask = null;
+      await task;
+    };
     try {
       const settings = getSettings();
       let project = getProject(projectId);
@@ -194,15 +202,6 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
         String(settings.motionServerUrl).trim() &&
         !settings.reviewBeforeMotion
       );
-      let pendingMotionTask = null;
-      let pipelineAborted = false;
-
-      const flushPendingMotion = async () => {
-        if (!pendingMotionTask) return;
-        const task = pendingMotionTask;
-        pendingMotionTask = null;
-        await task;
-      };
 
       for (let i = 0; i < updatedShots.length; i++) {
         if (!getProject(projectId)) return;
@@ -488,6 +487,14 @@ export function startRerollShot(projectId, shotId) {
   activeJobs.add(projectId);
 
   (async () => {
+    let pendingMotionTask = null;
+    let pipelineAborted = false;
+    const flushPendingMotion = async () => {
+      if (!pendingMotionTask) return;
+      const task = pendingMotionTask;
+      pendingMotionTask = null;
+      await task;
+    };
     try {
       const settings = getSettings();
       let project = getProject(projectId);
@@ -620,6 +627,14 @@ export function startReassemble(projectId) {
   activeJobs.add(projectId);
 
   (async () => {
+    let pendingMotionTask = null;
+    let pipelineAborted = false;
+    const flushPendingMotion = async () => {
+      if (!pendingMotionTask) return;
+      const task = pendingMotionTask;
+      pendingMotionTask = null;
+      await task;
+    };
     try {
       const settings = getSettings();
       let project = getProject(projectId);
@@ -769,6 +784,14 @@ export function startAnimateExistingProject(projectId) {
   activeJobs.add(projectId);
 
   (async () => {
+    let pendingMotionTask = null;
+    let pipelineAborted = false;
+    const flushPendingMotion = async () => {
+      if (!pendingMotionTask) return;
+      const task = pendingMotionTask;
+      pendingMotionTask = null;
+      await task;
+    };
     try {
       const settings = getSettings();
       let project = getProject(projectId);
@@ -924,6 +947,14 @@ export function startAnimateSingleShot(projectId, shotId) {
   activeJobs.add(projectId);
 
   (async () => {
+    let pendingMotionTask = null;
+    let pipelineAborted = false;
+    const flushPendingMotion = async () => {
+      if (!pendingMotionTask) return;
+      const task = pendingMotionTask;
+      pendingMotionTask = null;
+      await task;
+    };
     try {
       const settings = getSettings();
       let project = getProject(projectId);

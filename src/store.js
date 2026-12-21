@@ -90,16 +90,16 @@ export function resolveVisualProfile({ idea = '', style = 'drama', settings = {}
     };
   }
 
-  // Mặc định: Người thật K-Drama (RealVisXL)
+  // Mặc định: Người thật K-Drama (RealVisXL) — TUYỆT ĐỐI KHÔNG dùng tag booru/anime (masterpiece, best quality) vì làm RealVisXL bị bóng nhựa/3D!
   return {
     preset: 'kdrama',
     source,
     label: 'Người thật K-Drama (RealVisXL)',
     checkpoint: 'RealVisXL_V5.0_fp16.safetensors',
     clipSkip: 1,
-    stylePrompt: 'photorealistic cinematic live-action K-drama film still, 35mm lens, natural realistic skin texture, sharp focus, dramatic soft studio lighting, shallow depth of field, consistent actor face',
-    qualityTags: 'masterpiece, best quality, raw photo, 35mm film still, ultra detailed, natural skin texture, sharp focus, cinematic lighting',
-    negativePrompt: 'multiple heads, extra head, two heads, stacked bodies, split screen, collage, duplicate person, clone, fused bodies, extra limbs, extra arms, extra legs, mutated hands, polydactyly, 6 fingers, extra fingers, missing fingers, fused fingers, bad hands, long neck, asymmetrical eyes, cross-eyed, deformed face, uncanny valley, bad anatomy, lowres, worst quality, low quality, blurry, watermark, text, logo, signature, anime, cartoon, 3d render, illustration, cgi, jpeg artifacts'
+    stylePrompt: 'candid live-action Asian cinema still, shot on 35mm ARRI Alexa lens, natural imperfect skin texture with real pores, gritty authentic street and indoor lighting, natural film grain, subtle shadows, unretouched real human face',
+    qualityTags: 'raw unedited photograph, natural Kodak film grain, realistic lighting falloff, candid documentary realism, authentic real-world textures',
+    negativePrompt: 'plastic skin, airbrushed skin, smooth skin, waxy face, glossy skin, beauty filter, overly retouched, 3d render, cgi, unreal engine, digital art, painting, illustration, anime, cartoon, doll face, mannequin, uncanny valley, multiple heads, extra head, two heads, stacked bodies, split screen, collage, duplicate person, clone, fused bodies, extra limbs, extra arms, extra legs, mutated hands, polydactyly, 6 fingers, extra fingers, missing fingers, fused fingers, bad hands, long neck, asymmetrical eyes, cross-eyed, deformed face, bad anatomy, lowres, blurry, watermark, text, logo, signature'
   };
 }
 
@@ -113,7 +113,7 @@ export const DEFAULT_SETTINGS = {
   aistudioImageModel: 'gemini-nano-banana-3',
   forgeUrl: 'http://127.0.0.1:7862',
   forgeCheckpoint: 'RealVisXL_V5.0_fp16.safetensors',
-  forgeUseDmd2: true,
+  forgeUseDmd2: false,
   forgeEnableAdetailer: true,
   forgeEnableIpAdapter: true,
   forgeDualIpAdapter: true,

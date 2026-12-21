@@ -113,6 +113,7 @@ Người dùng sẽ gửi 1 đoạn TÂM Ý / Ý TƯỞNG. Nhiệm vụ của b�
    - Cảnh isSilent: true để dialogueText="" để hệ thống chạy thuần Wan2.1 I2V (không ép nhép miệng khi nhân vật đang im lặng diễn bằng mắt!).
 5. CẤU TRÚC & ĐỘ DÀI:
    - Thể loại: ${style}. Số cảnh: ${plan.shotCountLabel}.
+   - ${style === 'action' ? 'BẮT BUỘC cho thể loại HÀNH ĐỘNG (Combat Framing): ở các cảnh đánh nhau/né đòn/ra đòn, visualPrompt phải tả tư thế đang chuyển động thực (mid-motion dodge, dynamic weight transfer, tense combat stance, motion-blurred strike), hai đối thủ hướng mặt vào nhau rõ hướng trái ↔ phải (cấm đứng thẳng đơ nhìn camera!).' : 'Cân bằng giữa cảnh đối thoại và cảnh phản ứng ánh mắt.'}
    - Tạo 2–4 nhân vật chính (isMain: true, tuổi 25+) có ngoại hình & trang phục (outfit) tương phản rõ; có thể thêm nhân vật phụ/NPC đại diện nếu cần thoại phụ.
    - Kết cảnh cuối sắc bén tại một hành động đang mở hoặc cú lật kèo còn dư âm, KHÔNG viết đoạn tóm tắt hay triết lý kết bài.`;
 }
