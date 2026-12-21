@@ -291,6 +291,16 @@ function isCloseupShot({ isPortrait = false, cameraType = '', speakerPosition = 
   return false;
 }
 
+function isSingleFocusCloseup({ isPortrait = false, cameraType = '' }) {
+  if (isPortrait) return true;
+  const cam = String(cameraType || '').toLowerCase();
+  if (!cam) return false;
+  if (/(?:two-shot|2\s*người|đôi|toàn\s*cảnh|trung\s*cảnh|trung\s*cận|medium\s*close|wide|full\s*shot|group|establishing|qua\s*vai|over[\s-]*the[\s-]*shoulder)/i.test(cam)) {
+    return false;
+  }
+  return /(?:cận\s*cảnh|đặc\s*tả|chân\s*dung|close[\s-]*up|extreme\s*close|portrait|reaction\s*close|phản\s*ứng|ánh\s*mắt)/i.test(cam);
+}
+
 function cleanPositivePromptForSdxl(rawText) {
   // CLIP trong SDXL KHÔNG hiểu từ "no" -> ghi "no cartoon, no 3D render, no text" trong positive prompt sẽ làm ảnh bị lôi ngược vào!
   return String(rawText || '')
@@ -326,19 +336,21 @@ function shouldUseShotContinuity({ prevShot = null, currShot = null, prevImagePa
 }
 
 const EMOTION_FACE_AD = {
-  angry: 'furrowed brows, fierce intense glare, clenched jaw, angry expression',
+  angry: 'furrowed brows, fierce angry glare, clenched jaw, tense facial muscles, intense rage expression',
   cold: 'icy aloof gaze, composed stoic expression, sharp confident eyes',
   calm: 'calm natural gaze, relaxed serene facial expression',
-  shocked: 'wide shocked eyes, parted lips, startled disbelief expression',
-  shock: 'wide shocked eyes, parted lips, startled disbelief expression',
-  smug: 'confident sly smirk, slightly raised eyebrow, arrogant eyes',
-  smirk: 'confident sly smirk, slightly raised eyebrow, composed gaze',
-  sad: 'sorrowful moist eyes, slightly downturned lips, melancholic expression',
-  cry: 'glistening tears in eyes, trembling lips, vulnerable emotional face',
-  fear: 'wide fearful eyes, tense brow, anxious pale expression',
+  shocked: 'wide shocked eyes, parted gasping lips, raised eyebrows, startled disbelief expression',
+  shock: 'wide shocked eyes, parted gasping lips, raised eyebrows, startled disbelief expression',
+  smug: 'confident sly smirk, one slightly raised eyebrow, sharp mocking gaze',
+  smirk: 'confident sly smirk, one slightly raised eyebrow, sharp mocking gaze',
+  sad: 'sorrowful moist eyes, quivering downturned lips, furrowed grieving brows, melancholic expression',
+  cry: 'glistening tears streaming down cheeks, reddened eyes, trembling lips, raw emotional distress',
+  fear: 'grimacing in fear and pain, tense furrowed brows, wide panicked eyes, wincing mouth, pale anxious face',
   whisper: 'focused intimate gaze, slightly parted lips, intense eyes',
   happy: 'warm genuine smile, bright smiling eyes, soft joyful expression'
 };
+
+const HIGH_INTENSITY_EMOTIONS = new Set(['angry', 'shocked', 'shock', 'fear', 'cry', 'sad', 'smug', 'smirk']);
 
 function inferForgeEnvironmentBoost(promptText = '', isPortrait = false) {
   if (isPortrait) {
@@ -394,10 +406,16 @@ function buildForgePayload({
     : '';
   const loraTag = `${dmd2Tag}${realismLoraTag}`;
 
-  // Neo số lượng nhân vật ngay token đầu tiên để trị triệt để bệnh "3 đầu / nhân bản người" của SDXL!
-  const countAnchor = isPortrait || refImages.length <= 1
-    ? 'solo, 1person, single character, single head, correct human anatomy'
-    : '2people, two distinct characters standing side by side, clean framing, correct human anatomy';
+  // Neo số lượng nhân vật ngay token đầu tiên: ép solo sạch cho cảnh Cận cảnh phản ứng/ánh mắt để không bị cắt thân người thứ 2 thừa thãi vào rìa khung!
+  const singleFocus = isSingleFocusCloseup({ isPortrait, cameraType });
+  const effectiveRefs = singleFocus ? refImages.slice(0, 1) : refImages;
+  const countAnchor = singleFocus || effectiveRefs.length <= 1
+    ? 'solo, 1person, single character focus, single head, clean unobstructed framing, correct human anatomy'
+    : '2people, two distinct characters with clear spatial separation, clean unobstructed silhouettes, correct human anatomy';
+
+  const emoKey = String(emotion || '').toLowerCase().trim();
+  const emoFaceTag = EMOTION_FACE_AD[emoKey] || '';
+  const emotionBaseBoost = !isPortrait && emoFaceTag ? `, ${emoFaceTag}` : '';
 
   const cleanOutfit = cleanPositivePromptForSdxl(outfitLock);
   const outfitAnchor = cleanOutfit ? (/\bwearing\b/i.test(cleanOutfit) ? `, ${cleanOutfit}` : `, wearing ${cleanOutfit}`) : '';
@@ -406,27 +424,31 @@ function buildForgePayload({
   const depthBoost = inferForgeEnvironmentBoost(cleanBody, isPortrait);
   const isCombatShot = style === 'action' && !isPortrait && /(?:fight|punch|kick|dodge|strike|attack|chase|tackle|throw|block|combat|đánh|đấm|né|quật|đuổi)/i.test(cleanBody);
   const combatBoost = isCombatShot
-    ? ', dynamic mid-motion combat pose, authentic weight transfer, kinetic body lean, tense physical confrontation, subtle natural motion blur on strike'
+    ? ', dynamic mid-motion combat pose, clear spatial separation between fighters, authentic weight transfer, kinetic body lean, tense physical confrontation'
     : '';
   const qualityPart = profile.qualityTags || 'masterpiece, best quality, ultra detailed, sharp focus, cinematic lighting';
-  const fullPrompt = `${countAnchor}${outfitAnchor}, ${cleanBody}${combatBoost}${cleanStyle ? `, ${cleanStyle}` : ''}, ${depthBoost}, ${qualityPart}${loraTag}`;
-  const negativePrompt =
+  const fullPrompt = `${countAnchor}${outfitAnchor}, ${cleanBody}${emotionBaseBoost}${combatBoost}${cleanStyle ? `, ${cleanStyle}` : ''}, ${depthBoost}, ${qualityPart}${loraTag}`;
+  const baseNeg =
     profile.negativePrompt ||
     'multiple heads, extra head, two heads, stacked bodies, split screen, collage, duplicate person, clone, fused bodies, extra limbs, extra arms, extra legs, mutated hands, polydactyly, 6 fingers, extra fingers, missing fingers, fused fingers, bad hands, long neck, asymmetrical eyes, cross-eyed, deformed face, uncanny valley, bad anatomy, lowres, worst quality, low quality, blurry, watermark, text, logo, signature, jpeg artifacts';
+  const antiTangleNeg = singleFocus
+    ? ', cropped headless body, severed limb, random arm entering frame, awkward hand holding, extra legs, second person foreground, tangled limbs, fused arms'
+    : ', tangled limbs, fused arms, awkward hand holding, merged hands, cropped headless body, severed limb, extra legs';
+  const negativePrompt = `${baseNeg}${antiTangleNeg}`;
 
   const useImg2Img = tier === 1 && Boolean(prevImageBase64);
   const enableHires =
     tier === 1 &&
     !useImg2Img &&
     settings.forgeHiresCloseup !== false &&
-    isCloseupShot({ isPortrait, cameraType, speakerPosition, refCount: refImages.length, useDmd2 });
+    isCloseupShot({ isPortrait, cameraType, speakerPosition, refCount: effectiveRefs.length, useDmd2 });
 
   const alwayson_scripts = {};
 
   if (tier <= 2 && settings.forgeEnableAdetailer !== false && caps.hasAdetailer) {
     const adSteps = useDmd2 ? 6 : 14;
     const adCfg = useDmd2 ? 1.2 : (profile.preset === 'anime' ? 5.5 : 4.8);
-    const emoFaceTag = EMOTION_FACE_AD[String(emotion || '').toLowerCase()] || '';
+    const faceAdDenoise = HIGH_INTENSITY_EMOTIONS.has(emoKey) ? 0.38 : 0.32;
     const baseFacePrompt = profile.preset === 'anime'
       ? 'detailed anime face, symmetrical expressive eyes, clean linework, natural mouth'
       : 'authentic real human face, natural skin pores, subtle imperfections, candid 35mm film grain, realistic eyes, unretouched';
@@ -440,7 +462,7 @@ function buildForgePayload({
         ad_confidence: 0.3,
         ad_dilate_erode: 4,
         ad_mask_blur: 4,
-        ad_denoising_strength: 0.32,
+        ad_denoising_strength: faceAdDenoise,
         ad_inpaint_only_masked: true,
         ad_inpaint_only_masked_padding: 32,
         ad_use_steps: true,
@@ -472,10 +494,10 @@ function buildForgePayload({
     };
   }
 
-  if (tier <= 2 && settings.forgeEnableIpAdapter !== false && refImages.length > 0 && caps.hasControlnet && caps.ipFaceModel && caps.ipFaceModule) {
+  if (tier <= 2 && settings.forgeEnableIpAdapter !== false && effectiveRefs.length > 0 && caps.hasControlnet && caps.ipFaceModel && caps.ipFaceModule) {
     const rawWeight = Number(settings.forgeIpAdapterWeight);
     const weight = Number.isFinite(rawWeight) ? Math.min(0.95, Math.max(0.25, rawWeight)) : 0.65;
-    const useDual = tier === 1 && settings.forgeDualIpAdapter !== false && refImages.length >= 2;
+    const useDual = tier === 1 && !singleFocus && settings.forgeDualIpAdapter !== false && effectiveRefs.length >= 2;
     const baseUnit = {
       enabled: true,
       module: caps.ipFaceModule,
@@ -499,13 +521,13 @@ function buildForgePayload({
         args: [
           {
             ...baseUnit,
-            image: refImages[0].dataBase64,
+            image: effectiveRefs[0].dataBase64,
             mask_image: buildSplitMaskPngBase64(firstSide),
             weight: dualWeight
           },
           {
             ...baseUnit,
-            image: refImages[1].dataBase64,
+            image: effectiveRefs[1].dataBase64,
             mask_image: buildSplitMaskPngBase64(secondSide),
             weight: dualWeight
           }
@@ -516,7 +538,7 @@ function buildForgePayload({
         args: [
           {
             ...baseUnit,
-            image: refImages[0].dataBase64,
+            image: effectiveRefs[0].dataBase64,
             weight
           }
         ]
@@ -953,13 +975,32 @@ export async function generateShotMedia({
   }
 
   if (mode === 'api') {
-    const charLook = (shot.characterLooks || []).join('; ');
-    const outfitLock = (shot.characterOutfits || []).filter(Boolean).join('; ');
+    const singleClose = isSingleFocusCloseup({ isPortrait: false, cameraType: shot.cameraType || '' });
+    const rawLooks = Array.isArray(shot.characterLooks) ? shot.characterLooks : [];
+    const rawOutfits = Array.isArray(shot.characterOutfits) ? shot.characterOutfits.filter(Boolean) : [];
+    const rawRefPaths = Array.isArray(referencePaths) ? referencePaths : [];
+
+    // Với cảnh Cận cảnh phản ứng / ánh mắt: chỉ giữ đúng 1 nhân vật tiêu điểm (tránh nhồi trang phục/IP-Adapter người thứ 2 làm thừa tay/chân cụt ở rìa khung)
+    let effectiveLooks = rawLooks;
+    let effectiveOutfits = rawOutfits;
+    let effectiveRefPaths = rawRefPaths;
+    if (singleClose && rawLooks.length > 1) {
+      const spName = String(shot.speakerName || '').trim().toLowerCase();
+      const matchedLookIdx = spName ? rawLooks.findIndex((s) => String(s || '').toLowerCase().startsWith(`${spName}:`)) : -1;
+      const focusIdx = matchedLookIdx >= 0 ? matchedLookIdx : 0;
+      effectiveLooks = [rawLooks[focusIdx]];
+      const matchedOutfit = spName ? rawOutfits.find((s) => String(s || '').toLowerCase().startsWith(spName)) : null;
+      effectiveOutfits = matchedOutfit ? [matchedOutfit] : rawOutfits.slice(0, 1);
+      effectiveRefPaths = rawRefPaths[focusIdx] ? [rawRefPaths[focusIdx]] : rawRefPaths.slice(0, 1);
+    }
+
+    const charLook = effectiveLooks.join('; ');
+    const outfitLock = effectiveOutfits.join('; ');
     const imgPrompt = charLook ? `${shot.visualPrompt}. Characters: ${charLook}` : shot.visualPrompt;
     // AI Studio RPC trả HTTP 403 nếu đính kèm ảnh base64 inline.
     // Riêng Forge Local hỗ trợ IP-Adapter Plus Face: nạp sẵn char_*.png để khóa 100% đúng 1 mặt nhân vật!
     const refImages = settings.imageProvider === 'forge'
-      ? loadRefImages(projectDir, referencePaths)
+      ? loadRefImages(projectDir, effectiveRefPaths)
       : [];
     const prevFull = prevImagePath ? path.join(projectDir, prevImagePath) : null;
     await generateImage({
@@ -984,7 +1025,9 @@ export async function generateShotMedia({
 
     // Auto Quality & Face-Check trước khi gửi sang Colab GPU: nếu ảnh lỗi exposure/sót mặt cận/thừa đầu -> tự vẽ lại 1 lần với seed mới!
     if (settings.imageProvider === 'forge' && settings.forgeAutoQualityCheck !== false) {
-      const expectedFaces = Math.max(1, Array.isArray(shot.characterIds) ? shot.characterIds.length : refImages.length || 1);
+      const expectedFaces = singleClose
+        ? 1
+        : Math.max(1, Array.isArray(shot.characterIds) ? shot.characterIds.length : refImages.length || 1);
       const qc = await evaluateRenderedShotImage({
         imgPath,
         settings,
@@ -999,6 +1042,7 @@ export async function generateShotMedia({
           outputPath: imgPath,
           settings,
           visualProfile,
+          style,
           refImages,
           outfitLock,
           prevImagePath: null, // Vẽ lại sạch bằng txt2img khi cảnh cũ bị lỗi
@@ -1136,7 +1180,7 @@ export async function checkComfyuiHealth(url) {
   }
 }
 
-export { clipExists };
+export { clipExists, isSingleFocusCloseup, buildForgePayload };
 function clipExists(projectDir, relName) {
   return Boolean(relName && fs.existsSync(path.join(projectDir, relName)));
 }

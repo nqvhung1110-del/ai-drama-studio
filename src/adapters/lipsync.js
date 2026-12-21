@@ -123,21 +123,59 @@ export function pickShotMotionMode(shot, configuredMode = 'auto') {
   return 'both';
 }
 
-// Biểu cảm động 2 nhịp (starts -> shifts) giúp Wan2.1 biến đổi nét mặt tự nhiên như diễn viên thật, tuyệt đối không đơ tượng!
+// Diễn xuất điện ảnh kìm nén, chân thực (Grounded Cinema Acting — tuyệt đối tránh nhe răng gầm gừ hay trợn mắt quá lố trên Wan2.1!)
 const EMOTION_ACTING = {
-  angry: 'starts with tight controlled stare, then brows sharply knit together, nostrils flare subtly as jaw tightens and gaze intensifies',
-  cold: 'holds a calm unblinking stare, blinks slowly once, then eyes narrow subtly as chin lifts slightly with icy composure',
-  calm: 'natural soft blink, subtle shift in eye focus as expression warms gently while speaking with relaxed shoulder breathing',
-  shocked: 'starts composed, then pupils dart and eyes widen abruptly in disbelief, lips part with a quick breath before brows furrow',
-  shock: 'starts composed, then pupils dart and eyes widen abruptly in disbelief, lips part with a quick breath before brows furrow',
-  smug: 'starts neutral, then one eyebrow slowly arches as one corner of the lips curves into a subtle knowing smirk with a sideways glance',
-  smirk: 'starts neutral, then one eyebrow slowly arches as one corner of the lips curves into a subtle knowing smirk with a sideways glance',
-  sad: 'starts holding back emotion, then lower eyelids soften and glisten as gaze drops briefly before looking back up with quiet sorrow',
-  cry: 'starts fighting back tears, then eyes glisten and lower lip trembles gently with a deep emotional breath',
-  fear: 'freezes half a beat, eyes dart nervously to the side, chest rises in a shallow anxious breath as shoulders tense',
-  whisper: 'leans subtly closer, eyes dart briefly then lock intensely onto listener as lips move softly with hushed urgency',
-  happy: 'gaze softens warmly, eyes crinkle naturally at the corners as a genuine relaxed smile blooms gradually across the face'
+  angry: 'starts with a stern controlled stare, brows knit firmly with restrained tension, speaking intently without baring teeth',
+  cold: 'holds a calm unblinking stare, blinks slowly once, eyes narrow subtly with icy composure',
+  calm: 'natural soft blink, relaxed shoulder breathing, speaking steadily with grounded human presence',
+  shocked: 'freezes half a beat in quiet disbelief, eyes widen slightly while staying locked on the other person, quick tense breath',
+  shock: 'freezes half a beat in quiet disbelief, eyes widen slightly while staying locked on the other person, quick tense breath',
+  smug: 'starts neutral, one eyebrow lifts slightly with a subtle restrained half-smile and calm mocking gaze',
+  smirk: 'starts neutral, one eyebrow lifts slightly with a subtle restrained half-smile and calm mocking gaze',
+  sad: 'holds back emotion, lower eyelids soften as gaze dips briefly before looking back with quiet sorrow',
+  cry: 'fights back tears, eyes glisten softly with a trembling breath and quiet emotional vulnerability',
+  fear: 'tenses slightly, anxious eyes locked cautiously ahead, shallow nervous breath with defensive shoulder posture',
+  whisper: 'leans subtly closer, focused intimate eyes locked on listener, lips moving gently with hushed urgency',
+  happy: 'gaze softens warmly, eyes crinkle naturally at the corners as a relaxed genuine smile blooms softly'
 };
+
+// Lọc sạch các cụm từ dễ khiến Wan2.1 bịa cánh tay/ngón tay đấm vào mặt, quay ngược trái-phải hoặc nhe răng quái vật!
+export function sanitizeMotionPromptForWan(rawPrompt = '', { isActionShot = false } = {}) {
+  let text = String(rawPrompt || '').trim();
+  if (!text) return '';
+
+  // 1. Trị lỗi ngược hướng "snapping left/right" (screen-left vs character-left làm nhân vật quay mặt lơ nhau!)
+  text = text.replace(
+    /\b(?:head\s+)?(?:snapping|snaps?|jerks?|whips?)\s+(?:his\s+|her\s+)?(?:head\s+)?(?:to\s+the\s+)?(?:left|right)\b/gi,
+    'turns gaze sharply toward the other person'
+  );
+
+  // 2. Trị lỗi nhe răng gầm gừ như quái vật trên Wan2.1 ("aggressive sneer + jaw clenching")
+  text = text.replace(/\b(?:an?\s+)?(?:aggressive|cruel|vicious|fierce|angry|mocking)?\s*sneer(?:s|ing)?\b/gi, 'stern cold frown');
+  text = text.replace(/\b(?:snarl(?:s|ing)?|bar(?:e|es|ing)\s+(?:his\s+|her\s+)?teeth|grit(?:s|ting)?\s+(?:his\s+|her\s+)?teeth)\b/gi, 'tense stern expression');
+  text = text.replace(/\b(?:jaw\s+clench(?:es|ing)|clench(?:es|ing)\s+(?:his\s+|her\s+)?jaw)\b/gi, 'tense composed gaze');
+  text = text.replace(/\bnostrils?\s+flar(?:e|es|ing)\b/gi, 'intense focused eyes');
+
+  // 3. Trong cảnh đối thoại/thiết lập (không phải hành động đánh nhau), CẤM Wan2.1 tự bịa tay chọc ngón/vung tay từ hư không!
+  if (!isActionShot) {
+    text = text.replace(
+      /\b(?:and\s+)?(?:jabs?|points?|wags?|shakes?|thrusts?)\s+(?:one\s+|a\s+|his\s+|her\s+)?(?:rigid\s+|angry\s+)?(?:index\s+)?finger\s*(?:sharply|aggressively|angrily|downward|forward|at\s+[\w\s']+)?\b/gi,
+      'with tense intimidating posture'
+    );
+    text = text.replace(
+      /\b(?:raises?|lifts?|waves?)\s+(?:his\s+|her\s+)?(?:right\s+|left\s+)?(?:hand|arm|fist)\s*(?:threateningly|sharply|wildly|abruptly)?\b/gi,
+      'shifts shoulders tensely'
+    );
+    text = text.replace(/\b(?:lunges?|pounces?)\s+forward\b/gi, 'leans forward slowly');
+    text = text.replace(/\b(?:subtle\s+)?dramatic\s+shake\b|\bcamera\s+shake\b|\bshaky\s+camera\b/gi, 'steady organic camera breath');
+  }
+
+  return text
+    .replace(/\s*,\s*,+/g, ', ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s,.;]+|[\s,.;]+$/g, '')
+    .trim();
+}
 
 const VISUAL_MOTION_STYLES = {
   anime: '2D anime cel animation, smooth sakuga motion, preserve crisp 2D linework and flat cel shading',
@@ -183,13 +221,22 @@ const EMOTION_CAMERA_BREATH = {
   calm: 'steady organic cinema camera breath with subtle 35mm parallax'
 };
 
-function inferEyelineCue(shot) {
+function inferEyelineCue(shot, isSilent = false) {
   const count = Array.isArray(shot?.characterIds) ? shot.characterIds.length : 1;
   const pos = String(shot?.speakerPosition || 'auto').toLowerCase();
-  if (count >= 2 && pos === 'left') return 'speaker on left looking naturally toward right while listener reacts with blinking and micro eye shifts';
-  if (count >= 2 && pos === 'right') return 'speaker on right looking naturally toward left while listener reacts with blinking and micro eye shifts';
-  if (count >= 2) return 'speaking character talks naturally while listener reacts with alive eye shifts and subtle posture change';
-  return '';
+  if (count >= 2) {
+    if (isSilent) {
+      return 'both people keep eye contact with each other, never looking at the camera, reacting naturally with subtle posture and eye focus';
+    }
+    if (pos === 'left') {
+      return 'the person on the left speaks while looking directly at the person on the right, never looking at the camera, while the person on the right listens intently';
+    }
+    if (pos === 'right') {
+      return 'the person on the right speaks while looking directly at the person on the left, never looking at the camera, while the person on the left listens intently';
+    }
+    return 'speaking person talks while looking naturally at the other person, never looking at the camera';
+  }
+  return 'gaze stays naturally off-camera toward conversation partner, never staring directly into the camera lens';
 }
 
 const EMOTION_LABEL_EN = {
@@ -208,18 +255,17 @@ const EMOTION_LABEL_EN = {
 };
 
 export function buildMotionPrompt(shot, effectiveMode, style = 'drama', visualPreset = '', continuity = {}) {
-  let explicit = String(shot?.motionPrompt || '').trim();
-  if (style !== 'action' && explicit) {
-    explicit = explicit.replace(/\b(subtle\s+)?dramatic\s+shake\b|\bcamera\s+shake\b|\bshaky\s+camera\b/gi, 'steady organic camera breath');
-  }
-  const beat = String(shot?.actionBeat || '').trim();
+  const camLower = String(shot?.cameraType || '').toLowerCase();
+  const isActionShot = style === 'action' || /hành động|action|fight|combat|chase/i.test(camLower);
+  const explicit = sanitizeMotionPromptForWan(shot?.motionPrompt || '', { isActionShot });
+  const beat = sanitizeMotionPromptForWan(shot?.actionBeat || '', { isActionShot });
   const emoKey = String(shot?.emotion || '').toLowerCase();
   const emoArc = EMOTION_ACTING[emoKey] || EMOTION_ACTING.calm;
   const emoCam = EMOTION_CAMERA_BREATH[emoKey] || EMOTION_CAMERA_BREATH.calm;
   const ambientWorld = inferAmbientWorldMotion(shot);
-  const eyeline = inferEyelineCue(shot);
   const dlg = String(shot?.dialogueText || shot?.subtitleText || '').trim();
   const isSilent = Boolean(shot?.isSilent) || !dlg || dlg === '...' || dlg === '…';
+  const eyeline = inferEyelineCue(shot, isSilent);
 
   // Emotional Continuity: nối liền dư âm tâm lý từ cảnh trước sang đầu cảnh này (không bị reset mặt đơ ở mỗi cú cắt cảnh)
   const prevEmoKey = String(continuity?.prevEmotion || '').toLowerCase();
@@ -227,31 +273,41 @@ export function buildMotionPrompt(shot, effectiveMode, style = 'drama', visualPr
   let emoCue = emoArc;
   if (prevLabel) {
     if (prevEmoKey === emoKey && continuity?.sameSpeaker) {
-      emoCue = `carrying lingering ${prevLabel} without resetting expression, ${emoArc}`;
+      emoCue = `carrying lingering ${prevLabel}, ${emoArc}`;
     } else if (prevEmoKey !== emoKey) {
-      emoCue = `opening with lingering ${prevLabel} from previous beat, then ${emoArc}`;
+      emoCue = `shifting smoothly from ${prevLabel}, ${emoArc}`;
     }
   }
 
-  // Tinh gọn ~75-100 từ vàng (tránh loãng UMT5 của Wan2.1) với đủ: Medium + Nối cảm xúc 2 nhịp + Hành động + Hậu cảnh + Máy quay
+  // Tinh gọn ~65-90 từ vàng (tránh loãng & tránh cộng dồn 2 lớp cơ mặt gây nhe răng/quá lố trên Wan2.1!)
   const parts = [];
   const mediumLock = VISUAL_MOTION_STYLES[String(visualPreset || '').toLowerCase()];
   if (mediumLock) parts.push(mediumLock);
 
+  if (eyeline) parts.push(eyeline);
+
   if (explicit) {
     parts.push(explicit);
+    // Đã có motionPrompt chi tiết -> chỉ gắn neo diễn xuất kìm nén (KHÔNG nhồi chồng thêm EMOTION_ACTING gây over-acting!)
+    parts.push(
+      isSilent
+        ? 'restrained realistic facial acting, natural blinking, grounded body weight'
+        : 'grounded natural speaking expression, subtle blinking, realistic controlled body language'
+    );
   } else if (beat) {
     parts.push(beat);
-  } else if (effectiveMode === 'i2v' && style === 'action') {
+    parts.push(emoCue);
+  } else if (effectiveMode === 'i2v' && isActionShot) {
     parts.push('fluid decisive full-body movement, realistic momentum, hair and clothing responding naturally');
+    parts.push(emoCue);
   } else if (isSilent) {
-    parts.push('silent cinematic acting, subtle organic head turn and chest breathing, soulful alive eyes with natural catchlights');
+    parts.push('silent cinematic acting, subtle organic head movement and chest breathing, natural blinking');
+    parts.push(emoCue);
   } else {
-    parts.push('organic human speech rhythm, relaxed natural lip movement, subtle head tilt and grounded gesture');
+    parts.push('organic human speech rhythm, relaxed natural lip movement, subtle head tilt and grounded posture');
+    parts.push(emoCue);
   }
 
-  parts.push(emoCue);
-  if (eyeline) parts.push(eyeline);
   parts.push(ambientWorld);
 
   const camMove = {
@@ -259,11 +315,11 @@ export function buildMotionPrompt(shot, effectiveMode, style = 'drama', visualPr
     zoom_out: 'smooth slow camera pull-back revealing living background depth',
     pan_left: 'gentle cinematic pan left with organic handheld breath',
     pan_right: 'gentle cinematic pan right with organic handheld breath',
-    shake: style === 'action' ? 'dynamic handheld tracking camera with realistic inertia' : emoCam
+    shake: isActionShot ? 'dynamic handheld tracking camera with realistic inertia' : emoCam
   }[shot?.motionEffect] || emoCam;
   parts.push(camMove);
 
-  parts.push('natural human skin micro-movement, authentic candid film footage');
+  parts.push('authentic candid film footage, physically logical human motion');
   return parts.filter(Boolean).join(', ');
 }
 

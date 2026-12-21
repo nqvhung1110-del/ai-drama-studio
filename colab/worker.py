@@ -382,14 +382,17 @@ def run_i2v(
     fps = 16
     nf, st = _resolve_i2v_params(duration_sec, quality=quality, steps=steps, num_frames=num_frames)
     is_action = (style == 'action') or (mode == 'i2v')
-    # Wan2.1-I2V-14B + UniPC flow_shift=5.0: CFG 4.0 cho drama giúp da mặt & cơ mặt chuyển động tự nhiên như phim thật (không cứng kiểu AI)
+    # Wan2.1-I2V-14B + UniPC flow_shift=5.0: CFG 3.8 cho drama giúp giữ dáng tay/mặt sát ảnh gốc, diễn xuất tự nhiên (không tự bịa tay chọc mặt hay nhe răng lố!)
     if guidance_override is not None and 3.0 <= float(guidance_override) <= 6.0:
         guidance = round(float(guidance_override), 2)
     else:
-        guidance = 4.6 if is_action else 4.0
+        guidance = 4.4 if is_action else 3.8
     neg = (
         'static image, frozen, still frame, stiff mannequin, robotic movement, stiff facial muscles, '
-        'unchanging expression, frozen stare, plastic skin, doll face, uncanny AI sheen, over-smoothed skin, '
+        'unchanging expression, frozen stare, looking at camera, staring into camera, eye contact with camera, '
+        'breaking fourth wall, turning away from partner, baring teeth, snarling, wolf grin, exaggerated grimace, '
+        'cartoon overacting, sudden hand raising, finger poking face, awkward pointing gesture, unnatural arm movement, '
+        'plastic skin, doll face, uncanny AI sheen, over-smoothed skin, '
         'repetitive looping motion, dead eyes, blurry face, distorted face, melting face, distorted mouth, '
         'grotesque expression, sudden lunge toward camera, motion blur distortion, warped eyes, '
         'deformed hands, morphing hands, extra fingers, distorted fingers, appearing objects, extra limbs, '
@@ -449,20 +452,40 @@ def run_i2v(
 
 
 def _analyze_faces(img_path: str):
-    """Phát hiện toàn bộ khuôn mặt kèm tọa độ (x, y, w, h) để chọn đúng mặt người đang nói ở cảnh 1-3 người."""
+    """Phát hiện toàn bộ khuôn mặt (chính diện + góc nghiêng 3/4) kèm tọa độ (x, y, w, h) để chọn đúng mặt người nói ở cảnh 1-3 người."""
     try:
         img = cv2.imread(img_path)
         if img is None:
             return {'count': 0, 'max_ratio': 0.0, 'img_w': 0, 'img_h': 0, 'faces': []}
         h, w = img.shape[:2]
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        min_sz = (int(w * 0.08), int(w * 0.08))
         cascade_path = os.path.join(cv2.data.haarcascades, 'haarcascade_frontalface_default.xml')
         detector = cv2.CascadeClassifier(cascade_path)
-        raw_faces = detector.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=(int(w * 0.08), int(w * 0.08)))
-        if len(raw_faces) == 0:
+        raw_boxes = [tuple(b) for b in detector.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=min_sz)]
+
+        # Bổ sung phát hiện mặt nghiêng 3/4 (trái & phải) nếu mặt chính diện không bắt đủ (vd cảnh đối thoại góc nghiêng!)
+        if len(raw_boxes) < 2:
+            prof_path = os.path.join(cv2.data.haarcascades, 'haarcascade_profileface.xml')
+            if os.path.exists(prof_path):
+                pdet = cv2.CascadeClassifier(prof_path)
+                cand_prof = [tuple(b) for b in pdet.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=5, minSize=min_sz)]
+                flipped = cv2.flip(gray, 1)
+                for (fx, fy, fw, fh) in pdet.detectMultiScale(flipped, scaleFactor=1.12, minNeighbors=5, minSize=min_sz):
+                    cand_prof.append((int(w - fx - fw), int(fy), int(fw), int(fh)))
+                for (px, py, pw, ph) in cand_prof:
+                    pcx, pcy = px + pw * 0.5, py + ph * 0.5
+                    overlaps = any(
+                        abs(pcx - (bx + bw * 0.5)) < max(pw, bw) * 0.55 and abs(pcy - (by + bh * 0.5)) < max(ph, bh) * 0.55
+                        for (bx, by, bw, bh) in raw_boxes
+                    )
+                    if not overlaps:
+                        raw_boxes.append((px, py, pw, ph))
+
+        if len(raw_boxes) == 0:
             return {'count': 0, 'max_ratio': 0.0, 'img_w': w, 'img_h': h, 'faces': []}
         faces = []
-        for (fx, fy, fw, fh) in raw_faces:
+        for (fx, fy, fw, fh) in raw_boxes:
             faces.append({
                 'x': int(fx), 'y': int(fy), 'w': int(fw), 'h': int(fh),
                 'cx': (fx + fw / 2.0) / float(w),

@@ -89,7 +89,7 @@ Người dùng sẽ gửi 1 đoạn TÂM Ý / Ý TƯỞNG. Nhiệm vụ của b�
       "visualNoteVi": "Tóm tắt ngắn bằng tiếng Việt (1 câu) về bối cảnh, góc máy, vị trí nhân vật & NPC trong cảnh này để người dùng dễ đọc và sửa bằng tiếng Việt",
       "visualPrompt": "Prompt hình ảnh điện ảnh dọc 9:16 bằng tiếng Anh CÓ 3 LỚP CHIỀU SÂU RÕ RỆT: (1) tiền cảnh, (2) nhân vật đặt RÕ trái/phải/giữa khớp speakerPosition + hướng ánh mắt đúng quy tắc 180 độ (người bên trái nhìn sang phải, người bên phải nhìn sang trái), (3) toàn bộ cảnh vật xung quanh sống động (nhà cửa, cửa kính, ánh nắng/đèn đóm, xe cộ, cây cối và NPC quần chúng đang nhìn/xì xào/sinh hoạt ở hậu cảnh), không cắt mất đầu/mặt",
       "actionBeat": "Chuỗi động tác vật lý cụ thể bằng tiếng Anh CHỈ dùng cử chỉ cơ thể hoặc đạo cụ ĐÃ CẦM SẴN trong visualPrompt (vd: freezes mid-step, shifts eyes slowly toward speaker, clenches fingers slightly)",
-      "motionPrompt": "Mô tả CHUYỂN BIẾN NÉT MẶT 2 NHỊP & ANIMATION TỰ NHIÊN bằng tiếng Anh (<= 36 từ) cho Wan2.1 I2V: BẮT BUỘC có sự thay đổi biểu cảm từ đầu đến cuối cảnh (vd: starts composed, blinks once, then eyes narrow and one corner of lips curves subtly), cử chỉ đầu/vai/tay thật tự nhiên + chuyển động môi trường (gió, đèn xe, NPC hậu cảnh). TUYỆT ĐỐI KHÔNG tự mọc thêm đồ vật mới",
+      "motionPrompt": "Mô tả CHUYỂN ĐỘNG & DIỄN XUẤT KÌM NÉN, HỢP LOGIC VẬT LÝ bằng tiếng Anh (<= 34 từ) cho Wan2.1 I2V: CẤM ghi tên riêng (hãy ghi 'the man in grey shirt on the left', 'the man in black shirt on the right'); CẤM viết 'head snaps left/right' (hãy ghi 'turns to face the other person, never looking at camera'); CẤM các cử chỉ vung tay/chỉ ngón đột ngột nếu tay chưa giơ sẵn ở ảnh đầu và CẤM từ gây nhe răng quái vật ('sneer', 'baring teeth', 'snarling'). Ưu tiên ánh mắt khóa nhau, nhíu mày tự nhiên, hơi thở, nghiêng vai và hậu cảnh sống (xe cộ, gió, NPC)",
       "dialogueText": "Câu thoại ${langLabel} tự nhiên, khớp hơi thở (6-18 từ), ĐÁP TRỰC TIẾP vào câu/hành động cảnh trước. Nếu là cảnh thiết lập thế giới hoặc cảnh phản ứng im lặng (isSilent=true) thì để chuỗi rỗng \"\"",
       "subtitleText": "Phụ đề tiếng Việt ngắn gọn khớp dialogueText (<= 16 từ). Nếu isSilent=true thì để chuỗi rỗng \"\""
     }
@@ -108,12 +108,18 @@ Người dùng sẽ gửi 1 đoạn TÂM Ý / Ý TƯỞNG. Nhiệm vụ của b�
    - Câu thoại cảnh N+1 phải ăn khớp, đối đáp trực tiếp vào ý hoặc thái độ của cảnh N; cấm nhân vật tự thuyết minh lai lịch hay giải thích những điều người xem đã thấy trên hình.
 4. ANIMATION TỰ NHIÊN, QUY TẮC 180 ĐỘ & CHUYỂN BIẾN NÉT MẶT (Shot / Reverse-Shot):
    - Khi 2 nhân vật đối thoại qua lại, giữ chuẩn quy tắc 180 độ: Nhân vật A đứng bên trái ("left") nhìn sang phải ↔ Nhân vật B đứng bên phải ("right") nhìn sang trái để cắt cảnh mượt như phim điện ảnh. Sau câu thoại đắt giá của A, chèn cảnh cận phản ứng của B.
-   - Chống đơ AI: motionPrompt KHÔNG BAO GIỜ chỉ tả 1 trạng thái tĩnh, mà phải tả **sự chuyển biến nét mặt trong cảnh** (từ bình tĩnh → khẽ nhíu mày → ánh mắt sắc lại; từ sững sờ → hít sâu → cúi mắt).
-   - Chống morph bàn tay/đạo cụ cho Wan2.1: Mọi đồ vật xuất hiện trong actionBeat/motionPrompt BẮT BUỘC phải có sẵn trên tay trong visualPrompt; nếu không chỉ dùng cử chỉ cơ thể tự nhiên.
+   - Chống đơ & chống "diễn lố / sai logic" trên Wan2.1:
+     + Trong motionPrompt KHÔNG dùng tên riêng tiếng Việt (vì Wan2.1 không biết tên ai là ai) — phải gọi theo vị trí & màu áo ('the man on the left', 'the woman in uniform on the right'), và ghi rõ hướng nhìn về phía đối phương ('keeps eyes locked on the other person, never looking at camera').
+     + Trong cảnh đối thoại/thiết lập, diễn xuất phải KÌM NÉN như phim điện ảnh thật: CẤM viết 'jabs one finger sharply', 'points finger', 'raises fist abruptly' (khi ảnh gốc 2 tay đang hạ xuống sẽ bị Wan2.1 tự bịa cánh tay chọc mồm vô lý!) và CẤM viết 'aggressive sneer', 'jaw clenching', 'baring teeth' (làm mặt nhe răng như quái vật!).
+     + Mọi đồ vật hoặc tư thế tay trong actionBeat/motionPrompt BẮT BUỘC phải khớp tư thế ban đầu trong visualPrompt.
    - Cảnh isSilent: true để dialogueText="" để hệ thống chạy thuần Wan2.1 I2V (không ép nhép miệng khi nhân vật đang im lặng diễn bằng mắt!).
-5. CẤU TRÚC & ĐỘ DÀI:
+5. CẤU TRÚC, CHỐNG RỐI TAY CHÂN TRÊN SDXL & BIỂU CẢM RÕ RỆT:
    - Thể loại: ${style}. Số cảnh: ${plan.shotCountLabel}.
-   - ${style === 'action' ? 'BẮT BUỘC cho thể loại HÀNH ĐỘNG (Combat Framing): ở các cảnh đánh nhau/né đòn/ra đòn, visualPrompt phải tả tư thế đang chuyển động thực (mid-motion dodge, dynamic weight transfer, tense combat stance, motion-blurred strike), hai đối thủ hướng mặt vào nhau rõ hướng trái ↔ phải (cấm đứng thẳng đơ nhìn camera!).' : 'Cân bằng giữa cảnh đối thoại và cảnh phản ứng ánh mắt.'}
+   - LUẬT BỐ CỤC CHỐNG CẮT CỤT THÂN / RỐI CHI (BẮT BUỘC):
+     + Với mọi cảnh "Cận cảnh" hoặc "Cận cảnh phản ứng", chỉ đặt ĐÚNG 1 người trong characterIndices (`[speakerIndex]`) — TUYỆT ĐỐI không nhồi nửa thân/cánh tay/chân của người thứ 2 thò vào rìa ảnh gây cụt đầu hoặc dư chi!
+     + TUYỆT ĐỐI KHÔNG tả tư thế khóa khớp/vật lộn tay chân chồng chéo phức tạp giữa 2 người trong 1 ảnh tĩnh (dễ biến thành nắm tay nhau hoặc dính chi). Thay vào đó, hãy chia bố cục tách khoảng cách rõ ràng như phim hành động thật: người thắng đứng tách riêng 1 bước đầy uy lực nhìn xuống, kẻ thua quỳ/ngã lùi phía đối diện với biểu cảm đau đớn/hoảng sợ rõ rệt, HOẶC cắt sang cận cảnh 1 mình gương mặt nhăn nhó!
+     + Trong visualPrompt BẮT BUỘC ghi rõ cơ mặt cảm xúc vật lý cụ thể (vd: grimacing in pain with squinted eyes and gritted teeth, eyes wide in pale shock, fierce furrowed brows) — không để mặt trung tính đơ!
+   - ${style === 'action' ? 'BẮT BUỘC cho thể loại HÀNH ĐỘNG (Combat Framing): ở các cảnh đánh nhau/né đòn/ra đòn, visualPrompt tả rõ tư thế động tách người sạch sẽ (mid-motion dodge, dynamic weight transfer, tense combat stance), hai đối thủ hướng mặt vào nhau rõ hướng trái ↔ phải (cấm đứng thẳng đơ nhìn camera!).' : 'Cân bằng giữa cảnh đối thoại và cảnh phản ứng ánh mắt.'}
    - Tạo 2–4 nhân vật chính (isMain: true, tuổi 25+) có ngoại hình & trang phục (outfit) tương phản rõ; có thể thêm nhân vật phụ/NPC đại diện nếu cần thoại phụ.
    - Kết cảnh cuối sắc bén tại một hành động đang mở hoặc cú lật kèo còn dư âm, KHÔNG viết đoạn tóm tắt hay triết lý kết bài.`;
 }
