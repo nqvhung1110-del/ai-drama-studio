@@ -11,7 +11,7 @@ Tài liệu này giúp đối chiếu nhanh 2 đầu của Bridge mỗi khi ch�
 ---
 
 ## 2. Trạng thái hiện tại
-- **Phiên bản userscript:** `v2.4.0` (hiển thị trên bảng: `Drama Bridge v2.4 (3456)`)
+- **Phiên bản userscript:** `v2.6.0` (hiển thị trên bảng: `Drama Bridge v2.6 (3456)` — đồng bộ cơ chế anti-block của Story Bridge & dùng chung `W.__sharedAiStudioBridge` để chạy song song không xung đột)
 - **Model viết kịch bản (LLM):** chỉ dùng 3 model:
   1. `gemini-4-hydrogen` (mặc định)
   2. `gemini-helium`

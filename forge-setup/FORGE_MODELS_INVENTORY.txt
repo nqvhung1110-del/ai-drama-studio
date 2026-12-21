@@ -1,0 +1,65 @@
+=== FORGE LOCAL MODELS & EXTENSIONS INVENTORY (D:\Forge) ===
+Luu y: Cac file model nhi phan (.safetensors / .pth) nang >25GB nen khong nen vao zip, chi liet ke day du tai day de Gemini Web biet chinh xac may dang co gi.
+
+[Checkpoints - D:\Forge\webui\models\Stable-diffusion]
+  - Guofeng4.2XL.safetensors (6.94 GB)
+  - RealVisXL_V5.0_fp16.safetensors (6.94 GB)
+  - WAI-Nsfw-Illustrious-17.safetensors (6.94 GB)
+
+[LoRAs - D:\Forge\webui\models\Lora]
+  - dmd2_sdxl_4step_lora.safetensors (787.4 MB)
+  - photorealistic_slider_sdxl.safetensors (24.2 MB)
+
+[ControlNet - D:\Forge\webui\models\ControlNet]
+  - ip-adapter-plus-face_sdxl_vit-h.safetensors (847.5 MB)
+
+[ESRGAN Upscalers - D:\Forge\webui\models\ESRGAN]
+  - 4x-UltraSharp.pth (67.0 MB)
+  - ESRGAN_here (0.0 MB)
+
+[ADetailer Models - D:\Forge\webui\models\adetailer]
+  (trống)
+
+[Custom Extensions - D:\Forge\webui\extensions]
+  [DIR] adetailer
+  - put extensions here.txt (0.0 MB)
+
+[Built-in Extensions - D:\Forge\webui\extensions-builtin]
+  [DIR] extra-options-section
+  [DIR] forge_legacy_preprocessors
+  [DIR] forge_preprocessor_inpaint
+  [DIR] forge_preprocessor_marigold
+  [DIR] forge_preprocessor_normalbae
+  [DIR] forge_preprocessor_recolor
+  [DIR] forge_preprocessor_reference
+  [DIR] forge_preprocessor_revision
+  [DIR] forge_preprocessor_tile
+  [DIR] forge_space_animagine_xl_31
+  [DIR] forge_space_birefnet
+  [DIR] forge_space_example
+  [DIR] forge_space_florence_2
+  [DIR] forge_space_geowizard
+  [DIR] forge_space_iclight
+  [DIR] forge_space_idm_vton
+  [DIR] forge_space_illusion_diffusion
+  [DIR] forge_space_photo_maker_v2
+  [DIR] forge_space_sapiens_normal
+  [DIR] mobile
+  [DIR] prompt-bracket-checker
+  [DIR] ScuNET
+  [DIR] sd_forge_controlllite
+  [DIR] sd_forge_controlnet
+  [DIR] sd_forge_dynamic_thresholding
+  [DIR] sd_forge_fooocus_inpaint
+  [DIR] sd_forge_freeu
+  [DIR] sd_forge_ipadapter
+  [DIR] sd_forge_kohya_hrfix
+  [DIR] sd_forge_latent_modifier
+  [DIR] sd_forge_lora
+  [DIR] sd_forge_multidiffusion
+  [DIR] sd_forge_neveroom
+  [DIR] sd_forge_perturbed_attention
+  [DIR] sd_forge_sag
+  [DIR] sd_forge_stylealign
+  [DIR] soft-inpainting
+  [DIR] SwinIR

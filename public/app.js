@@ -1306,7 +1306,8 @@ async function openSettings() {
     $('#sAistudioImageModel').value = s.aistudioImageModel || 'gemini-nano-banana-3';
     $('#sForgeUrl').value = s.forgeUrl || 'http://127.0.0.1:7862';
     $('#sForgeCheckpoint').value = s.forgeCheckpoint || 'RealVisXL_V5.0_fp16.safetensors';
-    $('#sForgeUseDmd2').checked = s.forgeUseDmd2 !== false;
+    $('#sForgeUseDmd2').checked = s.forgeUseDmd2 === true;
+    $('#sForgeEnablePag').checked = s.forgeEnablePag !== false;
     $('#sForgeEnableAdetailer').checked = s.forgeEnableAdetailer !== false;
     $('#sForgeEnableHandFix').checked = s.forgeEnableHandFix !== false;
     $('#sForgeEnableIpAdapter').checked = s.forgeEnableIpAdapter !== false;
@@ -1371,6 +1372,7 @@ async function saveSettingsForm(e) {
         forgeUrl: $('#sForgeUrl').value.trim(),
         forgeCheckpoint: $('#sForgeCheckpoint').value.trim(),
         forgeUseDmd2: $('#sForgeUseDmd2').checked,
+        forgeEnablePag: $('#sForgeEnablePag').checked,
         forgeEnableAdetailer: $('#sForgeEnableAdetailer').checked,
         forgeEnableHandFix: $('#sForgeEnableHandFix').checked,
         forgeEnableIpAdapter: $('#sForgeEnableIpAdapter').checked,
@@ -1472,6 +1474,7 @@ async function testForgeRender() {
         forgeUrl: $('#sForgeUrl').value.trim(),
         forgeCheckpoint: $('#sForgeCheckpoint').value.trim(),
         forgeUseDmd2: $('#sForgeUseDmd2').checked,
+        forgeEnablePag: $('#sForgeEnablePag').checked,
         forgeEnableAdetailer: $('#sForgeEnableAdetailer').checked,
         forgeEnableHandFix: $('#sForgeEnableHandFix').checked,
         forgeEnableIpAdapter: $('#sForgeEnableIpAdapter').checked,

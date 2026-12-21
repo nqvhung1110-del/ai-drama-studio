@@ -991,11 +991,32 @@ export async function mergeEpisodes({ episodes = [], outDir, outVideoName = 'fin
   let accSec = 0;
   let srtIdx = 1;
 
+  const fadeSec = 0.25;
   for (let i = 0; i < valid.length; i++) {
     const ep = valid[i];
     inputs.push('-i', ep.videoPath);
-    fc.push(`[${i}:v]fps=30,scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v${i}]`);
-    fc.push(`[${i}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,aresample=async=1:first_pts=0[a${i}]`);
+    const vFilters = [
+      'fps=30',
+      'scale=1080:1920:force_original_aspect_ratio=decrease',
+      'pad=1080:1920:(ow-iw)/2:(oh-ih)/2',
+      'setsar=1',
+      'format=yuv420p'
+    ];
+    const aFilters = [
+      'aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo',
+      'aresample=async=1:first_pts=0'
+    ];
+    if (i > 0 && ep.durationSec > fadeSec * 2.5) {
+      vFilters.push(`fade=t=in:st=0:d=${fadeSec}`);
+      aFilters.push(`afade=t=in:st=0:d=${fadeSec}`);
+    }
+    if (i < valid.length - 1 && ep.durationSec > fadeSec * 2.5) {
+      const fadeOutStart = Math.max(0, Number((ep.durationSec - fadeSec).toFixed(3)));
+      vFilters.push(`fade=t=out:st=${fadeOutStart}:d=${fadeSec}`);
+      aFilters.push(`afade=t=out:st=${fadeOutStart}:d=${fadeSec}`);
+    }
+    fc.push(`[${i}:v]${vFilters.join(',')}[v${i}]`);
+    fc.push(`[${i}:a]${aFilters.join(',')}[a${i}]`);
     concatRefs.push(`[v${i}][a${i}]`);
 
     if (ep.srtPath && fs.existsSync(ep.srtPath)) {

@@ -131,6 +131,7 @@ export const DEFAULT_SETTINGS = {
   forgeUrl: 'http://127.0.0.1:7862',
   forgeCheckpoint: 'Guofeng4.2XL.safetensors',
   forgeUseDmd2: false,
+  forgeEnablePag: true,
   forgeEnableAdetailer: true,
   forgeEnableIpAdapter: true,
   forgeDualIpAdapter: true,
