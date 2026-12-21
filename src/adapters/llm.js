@@ -52,7 +52,7 @@ function resolveTargetShotPlan(duration, idea = '') {
   };
 }
 
-function buildSystemPrompt({ style, duration, dialogueLang, idea = '', visualPreset = '' }) {
+export function buildSystemPrompt({ style, duration, dialogueLang, idea = '', visualPreset = '' }) {
   const plan = resolveTargetShotPlan(duration, idea);
   const langLabel = dialogueLang === 'en' ? 'tiếng Anh tự nhiên' : 'tiếng Việt đời thực, tự nhiên';
   const isDonghua = String(visualPreset || '').toLowerCase() === 'donghua';
@@ -120,7 +120,7 @@ Người dùng sẽ gửi 1 đoạn TÂM Ý / Ý TƯỞNG. Nhiệm vụ của b�
 5. CẤU TRÚC, CHỐNG RỐI TAY CHÂN TRÊN SDXL & BIỂU CẢM RÕ RỆT:
    - Thể loại: ${style}. Số cảnh: ${plan.shotCountLabel}.
    - LUẬT BỐ CỤC CHỐNG CẮT CỤT THÂN / RỐI CHI (BẮT BUỘC):
-     + Với mọi cảnh "Cận cảnh" hoặc "Cận cảnh phản ứng", chỉ đặt ĐÚNG 1 người trong characterIndices (`[speakerIndex]`) — TUYỆT ĐỐI không nhồi nửa thân/cánh tay/chân của người thứ 2 thò vào rìa ảnh gây cụt đầu hoặc dư chi!
+     + Với mọi cảnh "Cận cảnh" hoặc "Cận cảnh phản ứng", chỉ đặt ĐÚNG 1 người trong characterIndices ([speakerIndex]) — TUYỆT ĐỐI không nhồi nửa thân/cánh tay/chân của người thứ 2 thò vào rìa ảnh gây cụt đầu hoặc dư chi!
      + TUYỆT ĐỐI KHÔNG tả tư thế khóa khớp/vật lộn tay chân chồng chéo phức tạp giữa 2 người trong 1 ảnh tĩnh (dễ biến thành nắm tay nhau hoặc dính chi). Thay vào đó, hãy chia bố cục tách khoảng cách rõ ràng như phim hành động thật: người thắng đứng tách riêng 1 bước đầy uy lực nhìn xuống, kẻ thua quỳ/ngã lùi phía đối diện với biểu cảm đau đớn/hoảng sợ rõ rệt, HOẶC cắt sang cận cảnh 1 mình gương mặt nhăn nhó!
      + Trong visualPrompt BẮT BUỘC ghi rõ cơ mặt cảm xúc vật lý cụ thể (vd: grimacing in pain with squinted eyes and gritted teeth, eyes wide in pale shock, fierce furrowed brows) — không để mặt trung tính đơ!
    - ${style === 'action' ? 'BẮT BUỘC cho thể loại HÀNH ĐỘNG (Combat Framing): ở các cảnh đánh nhau/né đòn/ra đòn, visualPrompt tả rõ tư thế động tách người sạch sẽ (mid-motion dodge, dynamic weight transfer, tense combat stance), hai đối thủ hướng mặt vào nhau rõ hướng trái ↔ phải (cấm đứng thẳng đơ nhìn camera!).' : 'Cân bằng giữa cảnh đối thoại và cảnh phản ứng ánh mắt.'}
