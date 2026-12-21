@@ -79,6 +79,12 @@ function bindOptionChips() {
         btn.classList.add('active');
         state.options[group] = group === 'duration' ? Number(btn.dataset.value) : btn.dataset.value;
         if (group === 'mode') syncModePill();
+        if (group === 'visualPreset') {
+          api('/api/settings', {
+            method: 'PUT',
+            body: JSON.stringify({ stylePreset: btn.dataset.value })
+          }).catch(() => {});
+        }
       });
     });
   });
@@ -274,13 +280,17 @@ function renderActiveProject() {
           (c) => `
           <div class="char-card">
             ${c.avatarUrl ? `<img class="char-avatar" src="${escapeHtml(c.avatarUrl)}" alt="${escapeHtml(c.name)}" />` : `<div class="char-avatar"></div>`}
-            <div>
+            <div style="flex:1;min-width:0;">
               <div class="char-name">${escapeHtml(c.name)}</div>
               <div class="char-role">${escapeHtml(c.role)}</div>
+              <button type="button" class="btn btn-secondary btn-sm btn-upload-avatar" data-char-id="${escapeHtml(c.id)}" data-char-name="${escapeHtml(c.name)}" style="margin-top:4px;padding:2px 7px;font-size:11px;" title="Tải ảnh chân dung mẫu của bạn để khóa đúng khuôn mặt này qua IP-Adapter">📷 Đổi ảnh mặt</button>
             </div>
           </div>`
         )
         .join('');
+      $('#characterList').querySelectorAll('.btn-upload-avatar').forEach((btn) => {
+        btn.addEventListener('click', () => uploadCharacterAvatar(btn.dataset.charId, btn.dataset.charName));
+      });
     }
   } else {
     state.lastCharsSig = '';
@@ -502,6 +512,56 @@ function updatePreview(p) {
   dlSrt.href = `/api/projects/${p.id}/download/srt`;
 }
 
+function splitLongChapterClient(text, maxPartChars = 3800) {
+  const clean = String(text || '').trim();
+  if (!clean) return [''];
+  if (clean.length <= maxPartChars + 400) return [clean];
+  const paragraphs = clean.split(/\r?\n+/).map((p) => p.trim()).filter(Boolean);
+  const parts = [];
+  let current = '';
+  for (const para of paragraphs) {
+    if (current && current.length + para.length + 2 > maxPartChars) {
+      parts.push(current.trim());
+      current = para;
+    } else {
+      current = current ? `${current}\n\n${para}` : para;
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+  if (parts.length > 1 && parts[parts.length - 1].length < 800) {
+    parts[parts.length - 2] = `${parts[parts.length - 2]}\n\n${parts.pop()}`;
+  }
+  return parts;
+}
+
+async function uploadCharacterAvatar(charId, charName = 'nhân vật') {
+  if (!state.activeProjectId || !charId) return;
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/png,image/jpeg,image/webp';
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    showToast(`Đang tải ảnh mặt mẫu cho ${charName}...`);
+    try {
+      const res = await fetch(`/api/projects/${state.activeProjectId}/characters/${encodeURIComponent(charId)}/avatar`, {
+        method: 'POST',
+        headers: { 'Content-Type': file.type || 'image/png' },
+        body: file
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      state.activeProject = data;
+      state.lastCharsSig = '';
+      renderActiveProject();
+      showToast(`✅ Đã khóa ảnh mặt gốc cho ${charName}! Bấm "Duyệt xong" hoặc "Vẽ lại" để áp dụng.`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+  input.click();
+}
+
 function openStoryJsonPicker() {
   const input = document.createElement('input');
   input.type = 'file';
@@ -521,20 +581,33 @@ function openStoryJsonPicker() {
       }
       const encyc = Array.isArray(data?.encyclopedia) ? data.encyclopedia : [];
       const title = data?.session?.customTitle || file.name.replace(/\.json$/i, '');
+      const activeCastProj = state.activeProject && Array.isArray(state.activeProject.characters) && state.activeProject.characters.length > 0
+        ? state.activeProject
+        : null;
       $('#storyImportTitle').textContent = `📖 ${title}`;
-      $('#storyImportMeta').textContent = `Tìm thấy ${turns.length} chương truyện & ${encyc.length} hồ sơ Wiki NPC/bối cảnh. Bấm chọn 1 chương để chuyển thẳng thành phim:`;
+      $('#storyImportMeta').textContent = `Tìm thấy ${turns.length} chương truyện & ${encyc.length} hồ sơ Wiki. Chương dài tự động chia thành nhiều Phần (~3.8k ký tự/phần) để giữ trọn 100% nội dung không bị cắt cụt:`;
       const listEl = $('#storyTurnList');
       listEl.innerHTML = turns
         .map((t, i) => {
           const raw = String(t.narrative || t.content || t.text || '').replace(/\*\*([^*]+)\*\*/g, '$1').trim();
+          const parts = splitLongChapterClient(raw, 3800);
           const firstLine = raw.split(/\r?\n/).map((x) => x.trim()).find(Boolean) || `Chương ${t.chapterNumber || i + 1}`;
-          const preview = raw.slice(0, 160).replace(/\s+/g, ' ');
+          const preview = raw.slice(0, 150).replace(/\s+/g, ' ');
+          const charLenTag = parts.length > 1
+            ? `<span style="font-size:11px;color:#fbbf24;font-weight:600;">📚 Chương dài (${(raw.length / 1000).toFixed(1)}k kt → tự chia ${parts.length} phần)</span>`
+            : `<span style="font-size:11px;color:#94a3b8;">${raw.length} ký tự · 1 tập trọn vẹn</span>`;
+          const partBtns = parts.length > 1
+            ? parts.map((_, pIdx) => `<button type="button" class="btn btn-primary btn-sm btn-pick-turn" data-idx="${i}" data-part="${pIdx}">🎬 Phần ${pIdx + 1}/${parts.length}</button>`).join('')
+            : `<button type="button" class="btn btn-primary btn-sm btn-pick-turn" data-idx="${i}" data-part="0">🎬 Chuyển chương này thành phim</button>`;
           return `
             <div style="padding:10px;border-radius:10px;border:1px solid rgba(148,163,184,0.22);background:rgba(15,23,42,0.65);display:flex;flex-direction:column;gap:6px;">
-              <div style="font-weight:700;font-size:13px;">${escapeHtml(firstLine.slice(0, 75))}</div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div style="font-weight:700;font-size:13px;">${escapeHtml(firstLine.slice(0, 75))}</div>
+                ${charLenTag}
+              </div>
               <div class="muted small" style="font-size:11.5px;line-height:1.35;">${escapeHtml(preview)}...</div>
-              <div style="display:flex;justify-content:flex-end;">
-                <button type="button" class="btn btn-primary btn-sm btn-pick-turn" data-idx="${i}">🎬 Chuyển chương này thành phim</button>
+              <div style="display:flex;justify-content:flex-end;gap:6px;flex-wrap:wrap;">
+                ${partBtns}
               </div>
             </div>`;
         })
@@ -543,6 +616,8 @@ function openStoryJsonPicker() {
       listEl.querySelectorAll('.btn-pick-turn').forEach((btn) => {
         btn.addEventListener('click', async () => {
           const picked = turns[Number(btn.dataset.idx)];
+          const partIndex = Number(btn.dataset.part) || 0;
+          const origLabel = btn.textContent;
           btn.disabled = true;
           btn.textContent = '⏳ Đang chuyển thể...';
           try {
@@ -552,6 +627,9 @@ function openStoryJsonPicker() {
                 session: data.session || {},
                 turn: picked,
                 encyclopedia: encyc,
+                partIndex,
+                visualPreset: state.options.visualPreset || 'donghua',
+                parentProjectId: partIndex > 0 && activeCastProj ? activeCastProj.id : undefined,
                 duration: 0,
                 mode: state.options.mode === 'mock' ? 'api' : state.options.mode
               })
@@ -559,10 +637,11 @@ function openStoryJsonPicker() {
             $('#storyImportModal').classList.add('hidden');
             await loadProjects();
             if (res.project?.id) selectProject(res.project.id);
-            showToast('✅ Đã nhập chương truyện + hồ sơ Wiki NPC thành công!');
+            const partMsg = res.totalParts > 1 ? ` (Phần ${res.partIndex + 1}/${res.totalParts})` : '';
+            showToast(`✅ Đã nhập chương truyện${partMsg} + hồ sơ Wiki thành công!`);
           } catch (err) {
             btn.disabled = false;
-            btn.textContent = '🎬 Chuyển chương này thành phim';
+            btn.textContent = origLabel;
             showToast(err.message);
           }
         });

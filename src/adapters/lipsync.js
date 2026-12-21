@@ -183,27 +183,34 @@ const VISUAL_MOTION_STYLES = {
   kdrama: '' // Wan2.1 tự nhiên nhất ở live-action khi không bị nhồi thêm chữ thừa
 };
 
-function inferAmbientWorldMotion(shot) {
+function inferAmbientWorldMotion(shot, visualPreset = '') {
   const ctx = `${shot?.visualPrompt || ''} ${shot?.motionPrompt || ''} ${shot?.narrativeBeat || ''}`.toLowerCase();
+  const isDonghua = String(visualPreset || '').toLowerCase() === 'donghua';
+  const donghuaFlourish = isDonghua
+    ? (/(?:hanfu|robe|silk|ribbon|palace|shrine|sword|immortal|cổ trang|tiên|kiếm|lụa|tông môn)/i.test(ctx)
+      ? ', silky fine hair strands and silk ribbons drifting gracefully in breeze, subtle floating luminous light motes, ethereal volumetric rim light'
+      : ', silky fine hair strands swaying gently in breeze, subtle luminous atmospheric light motes, refined 3D rim light shimmer')
+    : '';
+
   if (/(?:rain|storm|umbrella|wet street|mưa)/i.test(ctx)) {
-    return 'falling rain streaks with wet reflections, gentle wind moving hair and coat, drifting street bokeh';
+    return `falling rain streaks with wet reflections, gentle wind moving hair and coat, drifting street bokeh${donghuaFlourish}`;
+  }
+  if (/(?:shrine|palace|temple|sword|cultivat|sect|ancient|fantasy|hanfu|cổ trang|tông môn|kiếm|tiên)/i.test(ctx)) {
+    return `drifting incense mist and warm lantern shimmer, gentle breeze rippling robes and loose hair${donghuaFlourish}`;
+  }
+  if (/(?:street|sidewalk|city|road|car|traffic|scooter|motorbike|night|neon|alley|building|phố|đường|xe)/i.test(ctx)) {
+    return `soft bokeh car headlights gliding in background, blurred passersby moving past, warm streetlamps, night breeze ruffling hair${donghuaFlourish}`;
   }
   if (/(?:office|boardroom|conference|skyscraper|corporate|desk|văn phòng|công ty|phòng họp)/i.test(ctx)) {
-    return 'faint city traffic outside glass window, subtle blurred office staff in distance, floating sunlit dust motes, soft hair sway';
+    return `faint city traffic outside glass window, subtle blurred office staff in distance, floating sunlit dust motes, soft hair sway${donghuaFlourish}`;
   }
-  if (/(?:cafe|coffee|restaurant|banquet|party|hotel|lobby|bar|hall|tiệc|nhà hàng|quán)/i.test(ctx)) {
-    return 'blurred background guests moving naturally out of focus, warm lamp bokeh shimmer, gentle fabric sway';
-  }
-  if (/(?:shrine|palace|temple|sword|cultivat|sect|ancient|fantasy|cổ trang|tông môn|kiếm)/i.test(ctx)) {
-    return 'drifting incense mist and warm lantern shimmer, gentle breeze rippling robes and loose hair';
-  }
-  if (/(?:street|city|road|car|traffic|night|neon|alley|building|phố|đường|xe)/i.test(ctx)) {
-    return 'soft bokeh car headlights gliding in background, blurred passersby moving past, warm streetlamps, night breeze ruffling hair';
+  if (/(?:cafe|coffee|restaurant|banquet|party|hotel|lobby|bar|tiệc|nhà hàng|quán)/i.test(ctx)) {
+    return `blurred background guests moving naturally out of focus, warm lamp bokeh shimmer, gentle fabric sway${donghuaFlourish}`;
   }
   if (/(?:sun|sunlight|park|garden|tree|wind|rooftop|outdoor|sky|beach|nắng|gió|sân thượng|công viên)/i.test(ctx)) {
-    return 'warm golden sunbeams shifting through swaying leaves, gentle breeze ruffling hair and clothes';
+    return `warm golden sunbeams shifting through swaying leaves, gentle breeze ruffling hair and clothes${donghuaFlourish}`;
   }
-  return 'lived-in background depth with soft ambient light shift, floating dust motes, gentle hair and shoulder breathing';
+  return `lived-in background depth with soft ambient light shift, floating dust motes, gentle hair and shoulder breathing${donghuaFlourish}`;
 }
 
 const EMOTION_CAMERA_BREATH = {
@@ -262,7 +269,7 @@ export function buildMotionPrompt(shot, effectiveMode, style = 'drama', visualPr
   const emoKey = String(shot?.emotion || '').toLowerCase();
   const emoArc = EMOTION_ACTING[emoKey] || EMOTION_ACTING.calm;
   const emoCam = EMOTION_CAMERA_BREATH[emoKey] || EMOTION_CAMERA_BREATH.calm;
-  const ambientWorld = inferAmbientWorldMotion(shot);
+  const ambientWorld = inferAmbientWorldMotion(shot, visualPreset);
   const dlg = String(shot?.dialogueText || shot?.subtitleText || '').trim();
   const isSilent = Boolean(shot?.isSilent) || !dlg || dlg === '...' || dlg === '…';
   const eyeline = inferEyelineCue(shot, isSilent);

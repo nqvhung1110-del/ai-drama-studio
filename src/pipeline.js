@@ -116,6 +116,7 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
           dialogueLang: project.dialogueLang,
           mode,
           settings,
+          visualPreset: visualProfile.preset,
           lockedCharacters: project.lockedCharacters || [],
           previousLogline: project.previousLogline || ''
         });

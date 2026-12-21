@@ -80,17 +80,46 @@ function sendJson(res, status, data) {
   res.end(body);
 }
 
-function buildStoryTurnImportIdea({ session = {}, turn = {}, encyclopedia = [] }) {
+function splitLongChapter(text, maxPartChars = 3800) {
+  const clean = String(text || '').trim();
+  if (!clean) return [''];
+  if (clean.length <= maxPartChars + 400) return [clean];
+  const paragraphs = clean.split(/\r?\n+/).map((p) => p.trim()).filter(Boolean);
+  const parts = [];
+  let current = '';
+  for (const para of paragraphs) {
+    if (current && current.length + para.length + 2 > maxPartChars) {
+      parts.push(current.trim());
+      current = para;
+    } else {
+      current = current ? `${current}\n\n${para}` : para;
+    }
+  }
+  if (current.trim()) parts.push(current.trim());
+  // Gộp đoạn đuôi quá ngắn (< 800 ký tự) vào phần liền trước để tránh 1 phần cụt lủn
+  if (parts.length > 1 && parts[parts.length - 1].length < 800) {
+    parts[parts.length - 2] = `${parts[parts.length - 2]}\n\n${parts.pop()}`;
+  }
+  return parts;
+}
+
+function buildStoryTurnImportIdea({ session = {}, turn = {}, encyclopedia = [], partIndex = 0 }) {
   const rawNarrative = String(turn?.narrative || turn?.content || turn?.text || '').trim();
   const cleanNarrative = rawNarrative.replace(/\*\*([^*]+)\*\*/g, '$1').trim();
-  const firstLine = cleanNarrative.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
-  const chapterTitle = /^chương\s+\d+/i.test(firstLine)
-    ? firstLine.slice(0, 60)
-    : (session?.customTitle ? `${session.customTitle} - Lượt ${turn?.chapterNumber || turn?.turnIndex || 1}` : `Chương ${turn?.chapterNumber || 1}`);
+  const allParts = splitLongChapter(cleanNarrative, 3800);
+  const totalParts = allParts.length;
+  const safePartIdx = Math.max(0, Math.min(totalParts - 1, Number(partIndex) || 0));
+  const excerpt = allParts[safePartIdx] || cleanNarrative;
 
-  const narrLower = cleanNarrative.toLowerCase();
+  const firstLine = cleanNarrative.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+  const baseTitle = /^chương\s+\d+/i.test(firstLine)
+    ? firstLine.slice(0, 52)
+    : (session?.customTitle ? `${session.customTitle} - Lượt ${turn?.chapterNumber || turn?.turnIndex || 1}` : `Chương ${turn?.chapterNumber || 1}`);
+  const chapterTitle = totalParts > 1 ? `${baseTitle} (${safePartIdx + 1}/${totalParts})` : baseTitle;
+
+  const narrLower = excerpt.toLowerCase();
   const allEntries = Array.isArray(encyclopedia) ? encyclopedia : [];
-  // Chọn nhân vật chính + các NPC & địa danh có xuất hiện trong chương này
+  // Chọn nhân vật chính + các NPC & địa danh có xuất hiện trong phần chương này
   const mainChars = allEntries.filter((e) => String(e?.type || '').toUpperCase() === 'MAIN');
   const mentioned = allEntries.filter((e) => {
     const nm = String(e?.name || '').trim().toLowerCase();
@@ -113,19 +142,24 @@ function buildStoryTurnImportIdea({ session = {}, turn = {}, encyclopedia = [] }
         ? 'romance'
         : 'drama';
 
-  const excerpt = cleanNarrative.length > 4200 ? `${cleanNarrative.slice(0, 4200)}...` : cleanNarrative;
+  const partNotice = totalParts > 1
+    ? `LƯU Ý PHÂN HỒI: Đây là Phần ${safePartIdx + 1}/${totalParts} được tách mạch lạc từ 1 chương dài. Hãy chuyển thể trọn vẹn phần này và khép lại tại điểm cao trào tự nhiên để nối tiếp sang phần sau.`
+    : '';
   const parts = [
     `[CHUYỂN THỂ TỪ CHƯƠNG TRUYỆN: ${chapterTitle}]`,
+    partNotice,
     session?.genre ? `Thể loại gốc: ${session.genre}` : '',
     session?.worldSettings ? `Bối cảnh thế giới: ${String(session.worldSettings).slice(0, 450)}` : '',
     profileLines.length > 0 ? `HỒ SƠ NHÂN VẬT & BỐI CẢNH TỪ WIKI (BẮT BUỘC GIỮ ĐÚNG TÊN, NGOẠI HÌNH & TRANG PHỤC):\n${profileLines.join('\n')}` : '',
     `QUY TẮC CHUYỂN THỂ: Chuyển thể mạch truyện sau thành kịch bản phim 9:16 điện ảnh (chỉ tập trung hành động, đối thoại, ánh mắt, bối cảnh & NPC sống động). Giữ thoại trong ngoặc 「...」 làm lời thoại nói có Lip-Sync; nội tâm trong 『...』 chuyển thành cảnh cận ánh mắt không thoại (isSilent: true) hoặc diễn bằng hành động.`,
-    `NỘI DUNG CHƯƠNG TRUYỆN:\n${excerpt}`
+    `NỘI DUNG PHẦN CHƯƠNG TRUYỆN:\n${excerpt}`
   ].filter(Boolean);
 
   return {
-    title: chapterTitle.length > 45 ? `${chapterTitle.slice(0, 45).trim()}...` : chapterTitle,
+    title: chapterTitle.length > 48 ? `${chapterTitle.slice(0, 48).trim()}...` : chapterTitle,
     style,
+    partIndex: safePartIdx,
+    totalParts,
     idea: parts.join('\n\n')
   };
 }
@@ -401,35 +435,76 @@ const server = http.createServer(async (req, res) => {
       const built = buildStoryTurnImportIdea({
         session: body?.session || {},
         turn,
-        encyclopedia: body?.encyclopedia || []
+        encyclopedia: body?.encyclopedia || [],
+        partIndex: Number(body?.partIndex) || 0
       });
       const duration = [0, 15, 20, 30, 45, 60, 90].includes(Number(body?.duration))
         ? Number(body.duration)
         : 0; // Mặc định Tự do (Mở rộng 10-18 cảnh) để giữ trọn chi tiết chương truyện!
       const style = ['drama', 'action', 'horror', 'romance'].includes(body?.style) ? body.style : built.style;
       const mode = ['mock', 'api', 'comfyui'].includes(body?.mode) ? body.mode : (settings.mode === 'mock' ? 'api' : settings.mode);
+      const visualPreset = ['donghua', 'kdrama', 'anime', 'custom'].includes(String(body?.visualPreset || '').toLowerCase())
+        ? String(body.visualPreset).toLowerCase()
+        : (settings.stylePreset || 'donghua');
+
+      const newId = crypto.randomUUID();
+      let lockedChars = [];
+      let inheritedSeed = undefined;
+      let previousLogline = '';
+      if (body?.parentProjectId) {
+        const parentProj = getProject(String(body.parentProjectId));
+        if (parentProj && Array.isArray(parentProj.characters) && parentProj.characters.length > 0) {
+          const prevDir = path.join(STORAGE_DIR, parentProj.id);
+          const nextDir = path.join(STORAGE_DIR, newId);
+          fs.mkdirSync(nextDir, { recursive: true });
+          lockedChars = parentProj.characters.map((c) => {
+            let avatarPath = null;
+            if (c.avatarPath && fs.existsSync(path.join(prevDir, c.avatarPath))) {
+              fs.copyFileSync(path.join(prevDir, c.avatarPath), path.join(nextDir, c.avatarPath));
+              avatarPath = c.avatarPath;
+            }
+            return { ...c, avatarPath };
+          });
+          if (Number.isInteger(parentProj.baseSeed)) inheritedSeed = parentProj.baseSeed;
+          previousLogline = parentProj.logline || '';
+        }
+      }
 
       const project = saveProject({
-        id: crypto.randomUUID(),
+        id: newId,
         title: built.title,
         idea: built.idea,
         style,
+        visualPreset,
         duration,
         dialogueLang: body?.dialogueLang === 'en' ? 'en' : 'vi',
         mode,
+        ...(inheritedSeed ? { baseSeed: inheritedSeed } : {}),
+        ...(lockedChars.length > 0 ? { lockedCharacters: lockedChars, previousLogline } : {}),
         status: 'queued',
         error: null,
-        characters: [],
+        characters: lockedChars,
         shots: [],
         outputVideo: null,
         outputSrt: null,
         actualDuration: 0,
-        progress: { step: 1, label: 'Đang chuyển thể chương truyện thành kịch bản phim...', detail: 'Đọc hồ sơ nhân vật & bối cảnh từ Wiki truyện', percent: 8 }
+        progress: {
+          step: 1,
+          label: built.totalParts > 1
+            ? `Đang chuyển thể Phần ${built.partIndex + 1}/${built.totalParts} của chương truyện...`
+            : 'Đang chuyển thể chương truyện thành kịch bản phim...',
+          detail: lockedChars.length > 0
+            ? 'Giữ nguyên dàn nhân vật & ảnh mặt gốc từ phần trước'
+            : 'Đọc hồ sơ nhân vật & bối cảnh từ Wiki truyện',
+          percent: 8
+        }
       });
 
       startAutoPilot(project.id);
       return sendJson(res, 201, {
         ok: true,
+        partIndex: built.partIndex,
+        totalParts: built.totalParts,
         project: enrichProject(project),
         studioUrl: `http://localhost:${PORT}/?project=${encodeURIComponent(project.id)}`
       });
@@ -748,6 +823,41 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 202, enrichProject(getProject(id)));
     }
 
+    // Upload custom reference avatar image for a character (locks exact IP-Adapter face!)
+    const charAvatarMatch = pathname.match(/^\/api\/projects\/([^/]+)\/characters\/([^/]+)\/avatar$/);
+    if (charAvatarMatch && method === 'POST') {
+      const [, id, charId] = charAvatarMatch;
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      if (isProjectRunning(id)) return sendJson(res, 409, { error: 'Phim đang chạy, hãy chờ xong bước hiện tại rồi đổi ảnh mặt.' });
+      const chars = Array.isArray(p.characters) ? [...p.characters] : [];
+      const cIdx = chars.findIndex((c) => c.id === charId);
+      if (cIdx === -1) return sendJson(res, 404, { error: 'Không tìm thấy nhân vật.' });
+
+      const rawBuf = await readRawBuffer(req, 10 * 1024 * 1024);
+      if (!rawBuf || rawBuf.length < 256) {
+        return sendJson(res, 400, { error: 'File ảnh không hợp lệ hoặc bị rỗng.' });
+      }
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      const ext = ct.includes('jpeg') || ct.includes('jpg') ? '.jpg' : ct.includes('webp') ? '.webp' : '.png';
+      const dir = path.join(STORAGE_DIR, id);
+      fs.mkdirSync(dir, { recursive: true });
+      const safeCharId = String(charId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || String(cIdx);
+      const fileName = `char_${safeCharId}_custom_${Date.now()}${ext}`;
+      fs.writeFileSync(path.join(dir, fileName), rawBuf);
+
+      chars[cIdx] = { ...chars[cIdx], avatarPath: fileName, isMain: true };
+      const nextLocked = Array.isArray(p.lockedCharacters)
+        ? p.lockedCharacters.map((lc) => (lc.id === charId ? { ...lc, avatarPath: fileName } : lc))
+        : p.lockedCharacters;
+      const saved = saveProject({
+        ...p,
+        characters: chars,
+        ...(Array.isArray(nextLocked) ? { lockedCharacters: nextLocked } : {})
+      });
+      return sendJson(res, 200, enrichProject(saved));
+    }
+
     // Create sequel episode keeping the exact cast & portraits (0 portrait image tokens)
     const sequelMatch = pathname.match(/^\/api\/projects\/([^/]+)\/sequel$/);
     if (sequelMatch && method === 'POST') {
@@ -781,6 +891,7 @@ const server = http.createServer(async (req, res) => {
         previousLogline: prev.logline || prev.idea || '',
         lockedCharacters: lockedChars,
         style: prev.style || 'drama',
+        visualPreset: prev.visualPreset || prev.visualProfilePreset || getSettings().stylePreset || 'donghua',
         duration: [0, 15, 20, 30, 45, 60, 90].includes(Number(body.duration)) ? Number(body.duration) : (prev.duration ?? 20),
         dialogueLang: prev.dialogueLang || 'vi',
         mode: prev.mode || getSettings().mode || 'api',

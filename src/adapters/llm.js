@@ -52,9 +52,13 @@ function resolveTargetShotPlan(duration, idea = '') {
   };
 }
 
-function buildSystemPrompt({ style, duration, dialogueLang, idea = '' }) {
+function buildSystemPrompt({ style, duration, dialogueLang, idea = '', visualPreset = '' }) {
   const plan = resolveTargetShotPlan(duration, idea);
   const langLabel = dialogueLang === 'en' ? 'tiếng Anh tự nhiên' : 'tiếng Việt đời thực, tự nhiên';
+  const isDonghua = String(visualPreset || '').toLowerCase() === 'donghua';
+  const donghuaAestheticRule = isDonghua
+    ? `\n   - [MỸ HỌC 3D TRUNG QUỐC — DONGHUA CG BẮT BUỘC]: Phim đang chạy chế độ 3D Trung Quốc (Guofeng4.2XL). Mọi nhân vật chính trong appearance & outfit BẮT BUỘC được thiết kế cực kỳ ĐẸP MẮT theo chuẩn phim 3D Trung Quốc cao cấp (Đấu Phá Thương Khung / Phàm Nhân Tu Tiên / 3D đô thị cao cấp): ngũ quan thanh tú sắc nét (handsome refined East Asian features / breathtakingly gorgeous phoenix eyes, flawless luminous porcelain skin), kiểu tóc đẹp bồng bềnh có lọn sợi rõ nét, trang phục cắt may tinh xảo (cổ trang thì lụa thêu kim tuyến, trâm ngọc, dải lụa bay; hiện đại thì vest/áo khoác/đồng phục sang trọng sắc nét). Tuyệt đối KHÔNG tả ngoại hình xấu xí hay lôi thôi cho nhân vật chính!`
+    : '';
 
   return `Bạn là đạo diễn điện ảnh + biên kịch phim ngắn dọc 9:16 đẳng cấp cao.
 Người dùng sẽ gửi 1 đoạn TÂM Ý / Ý TƯỞNG. Nhiệm vụ của bạn là PHÁT TRIỂN THÀNH KỊCH BẢN MỞ RỘNG GIÀU NGỮ CẢNH, ĐẦY ĐỦ CẢNH VẬT XUNG QUANH, NPC, DIỄN BIẾN HỢP LÍ, LỜI THOẠI TỰ NHIÊN & ANIMATION KHỚP TỪNG NHỊP rồi xuất đúng cấu trúc JSON sau (không thêm văn bản ngoài JSON):
@@ -120,7 +124,7 @@ Người dùng sẽ gửi 1 đoạn TÂM Ý / Ý TƯỞNG. Nhiệm vụ của b�
      + TUYỆT ĐỐI KHÔNG tả tư thế khóa khớp/vật lộn tay chân chồng chéo phức tạp giữa 2 người trong 1 ảnh tĩnh (dễ biến thành nắm tay nhau hoặc dính chi). Thay vào đó, hãy chia bố cục tách khoảng cách rõ ràng như phim hành động thật: người thắng đứng tách riêng 1 bước đầy uy lực nhìn xuống, kẻ thua quỳ/ngã lùi phía đối diện với biểu cảm đau đớn/hoảng sợ rõ rệt, HOẶC cắt sang cận cảnh 1 mình gương mặt nhăn nhó!
      + Trong visualPrompt BẮT BUỘC ghi rõ cơ mặt cảm xúc vật lý cụ thể (vd: grimacing in pain with squinted eyes and gritted teeth, eyes wide in pale shock, fierce furrowed brows) — không để mặt trung tính đơ!
    - ${style === 'action' ? 'BẮT BUỘC cho thể loại HÀNH ĐỘNG (Combat Framing): ở các cảnh đánh nhau/né đòn/ra đòn, visualPrompt tả rõ tư thế động tách người sạch sẽ (mid-motion dodge, dynamic weight transfer, tense combat stance), hai đối thủ hướng mặt vào nhau rõ hướng trái ↔ phải (cấm đứng thẳng đơ nhìn camera!).' : 'Cân bằng giữa cảnh đối thoại và cảnh phản ứng ánh mắt.'}
-   - Tạo 2–4 nhân vật chính (isMain: true, tuổi 25+) có ngoại hình & trang phục (outfit) tương phản rõ; có thể thêm nhân vật phụ/NPC đại diện nếu cần thoại phụ.
+   - Tạo 2–4 nhân vật chính (isMain: true, tuổi 25+) có ngoại hình & trang phục (outfit) tương phản rõ; có thể thêm nhân vật phụ/NPC đại diện nếu cần thoại phụ.${donghuaAestheticRule}
    - Kết cảnh cuối sắc bén tại một hành động đang mở hoặc cú lật kèo còn dư âm, KHÔNG viết đoạn tóm tắt hay triết lý kết bài.`;
 }
 
@@ -310,6 +314,7 @@ export async function generateStoryboard({
   dialogueLang,
   mode,
   settings,
+  visualPreset = '',
   lockedCharacters = [],
   previousLogline = ''
 }) {
@@ -317,7 +322,7 @@ export async function generateStoryboard({
     return generateMockStoryboard({ idea, style, duration, dialogueLang });
   }
 
-  const systemPrompt = buildSystemPrompt({ style, duration, dialogueLang, idea });
+  const systemPrompt = buildSystemPrompt({ style, duration, dialogueLang, idea, visualPreset });
   let userPrompt = `Đoạn tâm ý / ý tưởng phim của người dùng:\n${idea}`;
   if (Array.isArray(lockedCharacters) && lockedCharacters.length > 0) {
     const castList = lockedCharacters
