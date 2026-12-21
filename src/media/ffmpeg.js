@@ -929,3 +929,104 @@ export async function assembleFinalVideo({
     totalDuration: Number(totalDuration.toFixed(1))
   };
 }
+
+function parseSrtTimeSec(ts) {
+  const m = String(ts || '').trim().match(/^(\d+):(\d+):(\d+)[,.](\d+)$/);
+  if (!m) return 0;
+  return Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) + Number(m[4]) / 1000;
+}
+
+function formatMergedSrtTime(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const ss = Math.floor(s % 60);
+  const ms = Math.round((s - Math.floor(s)) * 1000);
+  const pad2 = (n) => String(n).padStart(2, '0');
+  const pad3 = (n) => String(n).padStart(3, '0');
+  return `${pad2(h)}:${pad2(m)}:${pad2(ss)},${pad3(ms === 1000 ? 999 : ms)}`;
+}
+
+function shiftSrtBlocks(srtText, offsetSec, startIndex) {
+  const raw = String(srtText || '').replace(/^\uFEFF/, '').trim();
+  if (!raw) return { blocks: [], nextIndex: startIndex };
+  const chunks = raw.split(/\r?\n\r?\n+/);
+  const blocks = [];
+  let idx = startIndex;
+  for (const ch of chunks) {
+    const lines = ch.split(/\r?\n/).map((l) => l.trimEnd());
+    const timeLineIdx = lines.findIndex((l) => l.includes('-->'));
+    if (timeLineIdx === -1) continue;
+    const [a, b] = lines[timeLineIdx].split('-->').map((x) => x.trim());
+    const tStart = parseSrtTimeSec(a) + offsetSec;
+    const tEnd = parseSrtTimeSec(b) + offsetSec;
+    const body = lines.slice(timeLineIdx + 1).join('\n').trim();
+    if (!body) continue;
+    blocks.push(`${idx}\n${formatMergedSrtTime(tStart)} --> ${formatMergedSrtTime(tEnd)}\n${body}`);
+    idx++;
+  }
+  return { blocks, nextIndex: idx };
+}
+
+export async function mergeEpisodes({ episodes = [], outDir, outVideoName = 'final.mp4', outSrtName = 'captions.srt' }) {
+  if (!Array.isArray(episodes) || episodes.length < 2) {
+    throw new Error('Cần chọn ít nhất 2 tập phim đã hoàn thành để ghép.');
+  }
+  fs.mkdirSync(outDir, { recursive: true });
+  const valid = [];
+  for (const ep of episodes) {
+    if (ep?.videoPath && fs.existsSync(ep.videoPath)) {
+      const dur = await getMediaDuration(ep.videoPath);
+      if (dur > 0.2) valid.push({ ...ep, durationSec: dur });
+    }
+  }
+  if (valid.length < 2) {
+    throw new Error('Không đủ 2 file video hợp lệ (final.mp4) để ghép.');
+  }
+
+  const inputs = [];
+  const fc = [];
+  const concatRefs = [];
+  const allSrtBlocks = [];
+  let accSec = 0;
+  let srtIdx = 1;
+
+  for (let i = 0; i < valid.length; i++) {
+    const ep = valid[i];
+    inputs.push('-i', ep.videoPath);
+    fc.push(`[${i}:v]fps=30,scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v${i}]`);
+    fc.push(`[${i}:a]aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo,aresample=async=1:first_pts=0[a${i}]`);
+    concatRefs.push(`[v${i}][a${i}]`);
+
+    if (ep.srtPath && fs.existsSync(ep.srtPath)) {
+      const shifted = shiftSrtBlocks(fs.readFileSync(ep.srtPath, 'utf8'), accSec, srtIdx);
+      allSrtBlocks.push(...shifted.blocks);
+      srtIdx = shifted.nextIndex;
+    }
+    accSec += ep.durationSec;
+  }
+
+  fc.push(`${concatRefs.join('')}concat=n=${valid.length}:v=1:a=1[vout][aout]`);
+  await runFfmpeg([
+    '-y',
+    ...inputs,
+    '-filter_complex', fc.join(';'),
+    '-map', '[vout]',
+    '-map', '[aout]',
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-crf', '20',
+    '-pix_fmt', 'yuv420p',
+    '-c:a', 'aac',
+    '-b:a', '160k',
+    '-movflags', '+faststart',
+    outVideoName
+  ], outDir);
+
+  fs.writeFileSync(path.join(outDir, outSrtName), allSrtBlocks.join('\n\n') + (allSrtBlocks.length ? '\n' : ''), 'utf8');
+  return {
+    outputVideo: outVideoName,
+    outputSrt: outSrtName,
+    totalDuration: Number(accSec.toFixed(1))
+  };
+}

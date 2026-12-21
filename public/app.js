@@ -283,13 +283,23 @@ function renderActiveProject() {
             <div style="flex:1;min-width:0;">
               <div class="char-name">${escapeHtml(c.name)}</div>
               <div class="char-role">${escapeHtml(c.role)}</div>
-              <button type="button" class="btn btn-secondary btn-sm btn-upload-avatar" data-char-id="${escapeHtml(c.id)}" data-char-name="${escapeHtml(c.name)}" style="margin-top:4px;padding:2px 7px;font-size:11px;" title="Tải ảnh chân dung mẫu của bạn để khóa đúng khuôn mặt này qua IP-Adapter">📷 Đổi ảnh mặt</button>
+              <div style="display:flex;gap:4px;flex-wrap:wrap;margin-top:4px;">
+                <button type="button" class="btn btn-secondary btn-sm btn-upload-avatar" data-char-id="${escapeHtml(c.id)}" data-char-name="${escapeHtml(c.name)}" style="padding:2px 6px;font-size:10.5px;" title="Tải ảnh chân dung mẫu từ máy tính cho riêng nhân vật này">📷 Ảnh</button>
+                <button type="button" class="btn btn-secondary btn-sm btn-pick-cast" data-char-id="${escapeHtml(c.id)}" data-char-name="${escapeHtml(c.name)}" style="padding:2px 6px;font-size:10.5px;" title="Chọn tùy chọn 1 gương mặt đã lưu trong Kho mặt dùng chung">📚 Kho mặt</button>
+                ${c.avatarUrl ? `<button type="button" class="btn btn-secondary btn-sm btn-save-cast" data-char-id="${escapeHtml(c.id)}" data-char-name="${escapeHtml(c.name)}" data-char-gender="${escapeHtml(c.gender || 'female')}" style="padding:2px 6px;font-size:10.5px;" title="Lưu khuôn mặt đẹp này vào Kho dùng chung để tái sử dụng khi cần">💾 Lưu</button>` : ''}
+              </div>
             </div>
           </div>`
         )
         .join('');
       $('#characterList').querySelectorAll('.btn-upload-avatar').forEach((btn) => {
         btn.addEventListener('click', () => uploadCharacterAvatar(btn.dataset.charId, btn.dataset.charName));
+      });
+      $('#characterList').querySelectorAll('.btn-pick-cast').forEach((btn) => {
+        btn.addEventListener('click', () => openCastLibraryModal(btn.dataset.charId, btn.dataset.charName));
+      });
+      $('#characterList').querySelectorAll('.btn-save-cast').forEach((btn) => {
+        btn.addEventListener('click', () => saveCharacterToCastLibrary(btn.dataset.charId, btn.dataset.charName, btn.dataset.charGender));
       });
     }
   } else {
@@ -532,6 +542,209 @@ function splitLongChapterClient(text, maxPartChars = 3800) {
     parts[parts.length - 2] = `${parts[parts.length - 2]}\n\n${parts.pop()}`;
   }
   return parts;
+}
+
+let castLibraryTarget = { charId: null, charName: '' };
+let mergeCandidateList = [];
+
+async function saveCharacterToCastLibrary(charId, charName, gender = 'female') {
+  if (!state.activeProjectId || !charId) return;
+  try {
+    await api('/api/cast-library/from-character', {
+      method: 'POST',
+      body: JSON.stringify({
+        projectId: state.activeProjectId,
+        charId,
+        name: charName,
+        gender
+      })
+    });
+    showToast(`💾 Đã lưu ảnh mặt "${charName}" vào Kho mặt dùng chung!`);
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function renderCastLibraryGrid() {
+  const grid = $('#castLibraryGrid');
+  if (!grid) return;
+  grid.innerHTML = '<div class="muted small">Đang tải kho mặt...</div>';
+  try {
+    const data = await api('/api/cast-library');
+    const items = data.items || [];
+    if (items.length === 0) {
+      grid.innerHTML = '<div class="muted small" style="grid-column:1/-1;padding:12px 0;">Kho mặt đang trống. Bấm "➕ Thêm ảnh vào kho" hoặc bấm "💾 Lưu" trên nhân vật đẹp bất kỳ!</div>';
+      return;
+    }
+    grid.innerHTML = items
+      .map(
+        (it) => `
+        <div style="border:1px solid rgba(148,163,184,0.25);border-radius:10px;padding:6px;background:rgba(15,23,42,0.65);display:flex;flex-direction:column;gap:5px;">
+          <img src="${escapeHtml(it.imageUrl)}" alt="${escapeHtml(it.name)}" style="width:100%;aspect-ratio:3/4;object-fit:cover;border-radius:7px;" />
+          <div style="font-size:11.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(it.name)}</div>
+          <div style="display:flex;gap:4px;">
+            <button type="button" class="btn btn-primary btn-sm btn-apply-cast-item" data-cast-id="${escapeHtml(it.id)}" style="flex:1;padding:3px 4px;font-size:10.5px;">Chọn mặt này</button>
+            <button type="button" class="btn btn-secondary btn-sm btn-del-cast-item" data-cast-id="${escapeHtml(it.id)}" style="padding:3px 6px;font-size:10.5px;" title="Xóa khỏi kho">✕</button>
+          </div>
+        </div>`
+      )
+      .join('');
+    grid.querySelectorAll('.btn-apply-cast-item').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        if (!state.activeProjectId || !castLibraryTarget.charId) return;
+        btn.disabled = true;
+        try {
+          const updated = await api(
+            `/api/projects/${state.activeProjectId}/characters/${encodeURIComponent(castLibraryTarget.charId)}/apply-cast`,
+            { method: 'POST', body: JSON.stringify({ castId: btn.dataset.castId }) }
+          );
+          state.activeProject = updated;
+          state.lastCharsSig = '';
+          renderActiveProject();
+          $('#castLibraryModal').classList.add('hidden');
+          showToast(`✅ Đã gắn ảnh mặt từ Kho cho ${castLibraryTarget.charName}!`);
+        } catch (err) {
+          btn.disabled = false;
+          showToast(err.message);
+        }
+      });
+    });
+    grid.querySelectorAll('.btn-del-cast-item').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        try {
+          await api(`/api/cast-library/${encodeURIComponent(btn.dataset.castId)}`, { method: 'DELETE' });
+          await renderCastLibraryGrid();
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+  } catch (err) {
+    grid.innerHTML = `<div class="muted small">${escapeHtml(err.message)}</div>`;
+  }
+}
+
+function openCastLibraryModal(charId, charName = 'nhân vật') {
+  castLibraryTarget = { charId, charName };
+  $('#castLibraryTitle').textContent = `📚 Chọn mặt cho: ${charName}`;
+  $('#castLibraryModal').classList.remove('hidden');
+  renderCastLibraryGrid();
+}
+
+function uploadNewCastLibraryFace() {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/png,image/jpeg,image/webp';
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    const label = ($('#castUploadName')?.value || '').trim() || file.name.replace(/\.[^.]+$/, '');
+    try {
+      const res = await fetch(`/api/cast-library/upload?name=${encodeURIComponent(label)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': file.type || 'image/png' },
+        body: file
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      if ($('#castUploadName')) $('#castUploadName').value = '';
+      await renderCastLibraryGrid();
+      showToast(`✅ Đã thêm "${data.name}" vào Kho mặt!`);
+    } catch (err) {
+      showToast(err.message);
+    }
+  };
+  input.click();
+}
+
+function renderMergeEpisodeList() {
+  const box = $('#mergeEpisodeList');
+  if (!box) return;
+  if (mergeCandidateList.length === 0) {
+    box.innerHTML = '<div class="muted small">Chưa có tập phim nào hoàn thành (có video final.mp4) để ghép.</div>';
+    return;
+  }
+  box.innerHTML = mergeCandidateList
+    .map(
+      (ep, i) => `
+      <div style="display:flex;align-items:center;gap:8px;padding:7px 9px;border-radius:8px;border:1px solid rgba(148,163,184,0.22);background:rgba(15,23,42,0.65);">
+        <input type="checkbox" class="merge-ep-chk" data-idx="${i}" ${ep.checked ? 'checked' : ''} />
+        <div style="flex:1;min-width:0;">
+          <div style="font-size:12.5px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(ep.title)}</div>
+          <div class="muted small" style="font-size:11px;">${ep.actualDuration || ep.duration || 0}s</div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm btn-merge-up" data-idx="${i}" style="padding:2px 6px;" ${i === 0 ? 'disabled' : ''}>⬆</button>
+        <button type="button" class="btn btn-secondary btn-sm btn-merge-down" data-idx="${i}" style="padding:2px 6px;" ${i === mergeCandidateList.length - 1 ? 'disabled' : ''}>⬇</button>
+      </div>`
+    )
+    .join('');
+
+  box.querySelectorAll('.merge-ep-chk').forEach((chk) => {
+    chk.addEventListener('change', () => {
+      mergeCandidateList[Number(chk.dataset.idx)].checked = chk.checked;
+    });
+  });
+  box.querySelectorAll('.btn-merge-up').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.idx);
+      if (idx > 0) {
+        [mergeCandidateList[idx - 1], mergeCandidateList[idx]] = [mergeCandidateList[idx], mergeCandidateList[idx - 1]];
+        renderMergeEpisodeList();
+      }
+    });
+  });
+  box.querySelectorAll('.btn-merge-down').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const idx = Number(btn.dataset.idx);
+      if (idx < mergeCandidateList.length - 1) {
+        [mergeCandidateList[idx + 1], mergeCandidateList[idx]] = [mergeCandidateList[idx], mergeCandidateList[idx + 1]];
+        renderMergeEpisodeList();
+      }
+    });
+  });
+}
+
+function openMergeEpisodesModal() {
+  const ready = (state.projects || []).filter((p) => p.outputVideoUrl);
+  mergeCandidateList = ready.map((p, i) => ({
+    id: p.id,
+    title: p.title,
+    duration: p.duration,
+    actualDuration: p.actualDuration,
+    checked: i < 2
+  }));
+  if ($('#mergeTitleInput')) $('#mergeTitleInput').value = '';
+  renderMergeEpisodeList();
+  $('#mergeEpisodesModal').classList.remove('hidden');
+}
+
+async function confirmMergeEpisodes() {
+  const pickedIds = mergeCandidateList.filter((e) => e.checked).map((e) => e.id);
+  if (pickedIds.length < 2) {
+    showToast('Hãy tích chọn ít nhất 2 tập phim đã hoàn thành để ghép nhé!');
+    return;
+  }
+  const btn = $('#confirmMergeEpisodesBtn');
+  btn.disabled = true;
+  btn.textContent = '⏳ Đang ghép MP4 + SRT...';
+  try {
+    const merged = await api('/api/projects/merge', {
+      method: 'POST',
+      body: JSON.stringify({
+        projectIds: pickedIds,
+        title: ($('#mergeTitleInput')?.value || '').trim()
+      })
+    });
+    $('#mergeEpisodesModal').classList.add('hidden');
+    await loadProjects();
+    if (merged?.id) selectProject(merged.id);
+    showToast(`🎉 Đã ghép xong ${pickedIds.length} tập thành 1 phim dài (${merged.actualDuration}s)!`);
+  } catch (err) {
+    showToast(err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '🎬 Ghép thành 1 phim dài';
+  }
 }
 
 async function uploadCharacterAvatar(charId, charName = 'nhân vật') {
@@ -1302,6 +1515,12 @@ function init() {
   $('#createBtn').addEventListener('click', createProject);
   $('#importStoryJsonBtn')?.addEventListener('click', openStoryJsonPicker);
   $('#closeStoryImportBtn')?.addEventListener('click', () => $('#storyImportModal')?.classList.add('hidden'));
+  $('#openMergeEpisodesBtn')?.addEventListener('click', openMergeEpisodesModal);
+  $('#closeMergeEpisodesBtn')?.addEventListener('click', () => $('#mergeEpisodesModal')?.classList.add('hidden'));
+  $('#cancelMergeEpisodesBtn')?.addEventListener('click', () => $('#mergeEpisodesModal')?.classList.add('hidden'));
+  $('#confirmMergeEpisodesBtn')?.addEventListener('click', confirmMergeEpisodes);
+  $('#closeCastLibraryBtn')?.addEventListener('click', () => $('#castLibraryModal')?.classList.add('hidden'));
+  $('#castUploadNewBtn')?.addEventListener('click', uploadNewCastLibraryFace);
   $('#newProjectBtn').addEventListener('click', () => {
     $('#ideaInput').focus();
     window.scrollTo({ top: 0, behavior: 'smooth' });

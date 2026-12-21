@@ -193,6 +193,7 @@ async function getForgeCapabilities(baseUrl, { force = false } = {}) {
   const txtScripts = (scripts?.txt2img || []).map((s) => String(s || '').toLowerCase());
   const hasAdetailer = txtScripts.some((s) => s.includes('adetailer'));
   const hasControlnet = txtScripts.some((s) => s.includes('controlnet'));
+  const hasPag = txtScripts.some((s) => s.includes('perturbedattentionguidance'));
 
   const modelList = Array.isArray(cnModels?.model_list) ? cnModels.model_list : [];
   const ipFaceModel =
@@ -234,6 +235,7 @@ async function getForgeCapabilities(baseUrl, { force = false } = {}) {
   const data = {
     hasAdetailer,
     hasControlnet,
+    hasPag,
     ipFaceModel,
     ipFaceModule,
     checkpoints,
@@ -498,6 +500,13 @@ function buildForgePayload({
     }
     alwayson_scripts.ADetailer = {
       args: [true, false, ...adSlots]
+    };
+  }
+
+  // PerturbedAttentionGuidance (PAG) tích hợp sẵn trên Forge: tăng độ nét tóc sợi, ánh mắt & trang phục 3D cho Guofeng4.2XL (0 tốn thêm peak VRAM!)
+  if (tier === 1 && !useDmd2 && profile.preset === 'donghua' && caps.hasPag && settings.forgeEnablePag !== false) {
+    alwayson_scripts['PerturbedAttentionGuidance Integrated'] = {
+      args: [true, 2.5, 0.0, 0.0, 0.75]
     };
   }
 

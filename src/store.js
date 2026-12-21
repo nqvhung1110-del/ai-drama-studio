@@ -12,11 +12,13 @@ export const FONTS_DIR = path.join(ROOT_DIR, 'fonts');
 export const ASSETS_DIR = path.join(ROOT_DIR, 'assets');
 export const BGM_DIR = path.join(ASSETS_DIR, 'bgm');
 export const SFX_DIR = path.join(ASSETS_DIR, 'sfx');
+export const CAST_DIR = path.join(ASSETS_DIR, 'cast');
 
 const PROJECTS_FILE = path.join(DATA_DIR, 'projects.json');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
+const CAST_LIBRARY_FILE = path.join(DATA_DIR, 'cast_library.json');
 
-for (const dir of [DATA_DIR, STORAGE_DIR, CACHE_DIR, FONTS_DIR, ASSETS_DIR, BGM_DIR, SFX_DIR]) {
+for (const dir of [DATA_DIR, STORAGE_DIR, CACHE_DIR, FONTS_DIR, ASSETS_DIR, BGM_DIR, SFX_DIR, CAST_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
@@ -289,4 +291,39 @@ export function getProjectDir(id) {
   const dir = path.join(STORAGE_DIR, id);
   fs.mkdirSync(dir, { recursive: true });
   return dir;
+}
+
+export function listCastLibrary() {
+  const items = readJson(CAST_LIBRARY_FILE, []);
+  return items
+    .filter((it) => it && it.fileName && fs.existsSync(path.join(CAST_DIR, it.fileName)))
+    .sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+}
+
+export function addCastLibraryEntry({ name, gender = 'female', styleTag = '3D Trung Quốc', fileName }) {
+  const items = readJson(CAST_LIBRARY_FILE, []);
+  const entry = {
+    id: crypto.randomUUID(),
+    name: String(name || 'Nhân vật mẫu').trim().slice(0, 48),
+    gender: gender === 'male' ? 'male' : 'female',
+    styleTag: String(styleTag || '3D Trung Quốc').trim().slice(0, 32),
+    fileName,
+    createdAt: new Date().toISOString()
+  };
+  items.unshift(entry);
+  writeJson(CAST_LIBRARY_FILE, items);
+  return entry;
+}
+
+export function deleteCastLibraryEntry(id) {
+  const items = readJson(CAST_LIBRARY_FILE, []);
+  const target = items.find((it) => it.id === id);
+  if (!target) return false;
+  const filtered = items.filter((it) => it.id !== id);
+  writeJson(CAST_LIBRARY_FILE, filtered);
+  try {
+    const fp = path.join(CAST_DIR, target.fileName);
+    if (fs.existsSync(fp)) fs.unlinkSync(fp);
+  } catch { /* ignore */ }
+  return true;
 }

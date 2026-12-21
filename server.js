@@ -10,15 +10,19 @@ import {
   CACHE_DIR,
   BGM_DIR,
   SFX_DIR,
+  CAST_DIR,
   listProjects,
   getProject,
   saveProject,
   deleteProject,
   getPublicSettings,
   saveSettings,
-  getSettings
+  getSettings,
+  listCastLibrary,
+  addCastLibraryEntry,
+  deleteCastLibraryEntry
 } from './src/store.js';
-import { checkFfmpegAvailable, normalizeVideoClip } from './src/media/ffmpeg.js';
+import { checkFfmpegAvailable, normalizeVideoClip, mergeEpisodes } from './src/media/ffmpeg.js';
 import { checkComfyuiHealth, checkForgeHealth, renderForgeTestImage } from './src/adapters/media.js';
 import { checkMotionServerHealth, pickShotMotionMode, buildMotionPrompt, resolveMotionPreset } from './src/adapters/lipsync.js';
 import { translateShotDirectionVi } from './src/adapters/llm.js';
@@ -510,6 +514,106 @@ const server = http.createServer(async (req, res) => {
       });
     }
 
+    // Merge multiple completed episodes (final.mp4 + captions.srt) into one long movie
+    if (pathname === '/api/projects/merge' && method === 'POST') {
+      const body = await readBody(req);
+      const ids = Array.isArray(body?.projectIds) ? body.projectIds.map((x) => String(x || '').trim()).filter(Boolean) : [];
+      if (ids.length < 2) {
+        return sendJson(res, 400, { error: 'Hãy chọn ít nhất 2 tập phim đã hoàn thành để ghép.' });
+      }
+      const sourceProjects = ids.map((pid) => getProject(pid)).filter(Boolean);
+      const episodes = sourceProjects
+        .filter((p) => p.outputVideo)
+        .map((p) => ({
+          id: p.id,
+          title: p.title,
+          videoPath: path.join(STORAGE_DIR, p.id, p.outputVideo),
+          srtPath: p.outputSrt ? path.join(STORAGE_DIR, p.id, p.outputSrt) : null
+        }));
+      if (episodes.length < 2) {
+        return sendJson(res, 400, { error: 'Cần ít nhất 2 tập đã có video thành phẩm (final.mp4) để ghép.' });
+      }
+      const newId = crypto.randomUUID();
+      const outDir = path.join(STORAGE_DIR, newId);
+      const merged = await mergeEpisodes({ episodes, outDir });
+      const first = sourceProjects[0];
+      const mergedTitle = String(body?.title || '').trim() ||
+        `${String(first.title || 'Phim ngắn').replace(/\s*\((?:Tập \d+|\d+\/\d+)\)$/i, '')} (Bản đầy đủ ${episodes.length} tập)`;
+      const project = saveProject({
+        id: newId,
+        title: mergedTitle.slice(0, 64),
+        idea: `Ghép liền mạch ${episodes.length} tập: ${episodes.map((e) => e.title).join(' → ')}`,
+        logline: `Phim đầy đủ ghép từ ${episodes.length} tập (${merged.totalDuration}s)`,
+        style: first.style || 'drama',
+        visualPreset: first.visualPreset || first.visualProfilePreset || 'donghua',
+        visualProfileLabel: first.visualProfileLabel || '',
+        duration: Math.round(merged.totalDuration),
+        actualDuration: merged.totalDuration,
+        dialogueLang: first.dialogueLang || 'vi',
+        mode: first.mode || 'api',
+        isMergedEpisode: true,
+        mergedFromIds: episodes.map((e) => e.id),
+        status: 'completed',
+        error: null,
+        characters: [],
+        shots: [],
+        outputVideo: merged.outputVideo,
+        outputSrt: merged.outputSrt,
+        progress: { step: 3, label: 'Hoàn tất ghép phim dài!', detail: `Đã nối ${episodes.length} tập (${merged.totalDuration}s) kèm phụ đề .srt`, percent: 100 }
+      });
+      return sendJson(res, 201, enrichProject(project));
+    }
+
+    // Opt-in Cast Library (Kho mặt dùng chung — CHỈ áp dụng khi người dùng chủ động chọn!)
+    if (pathname === '/api/cast-library' && method === 'GET') {
+      const items = listCastLibrary().map((it) => ({
+        ...it,
+        imageUrl: `/cast-assets/${encodeURIComponent(it.fileName)}`
+      }));
+      return sendJson(res, 200, { items });
+    }
+    if (pathname === '/api/cast-library/upload' && method === 'POST') {
+      const name = String(urlObj.searchParams.get('name') || 'Nhân vật mẫu').trim();
+      const gender = urlObj.searchParams.get('gender') === 'male' ? 'male' : 'female';
+      const styleTag = String(urlObj.searchParams.get('styleTag') || '3D Trung Quốc').trim();
+      const rawBuf = await readRawBuffer(req, 10 * 1024 * 1024);
+      if (!rawBuf || rawBuf.length < 256) {
+        return sendJson(res, 400, { error: 'File ảnh không hợp lệ hoặc bị rỗng.' });
+      }
+      const ct = String(req.headers['content-type'] || '').toLowerCase();
+      const ext = ct.includes('jpeg') || ct.includes('jpg') ? '.jpg' : ct.includes('webp') ? '.webp' : '.png';
+      const fileName = `cast_${Date.now()}_${crypto.randomBytes(3).toString('hex')}${ext}`;
+      fs.mkdirSync(CAST_DIR, { recursive: true });
+      fs.writeFileSync(path.join(CAST_DIR, fileName), rawBuf);
+      const entry = addCastLibraryEntry({ name, gender, styleTag, fileName });
+      return sendJson(res, 201, { ...entry, imageUrl: `/cast-assets/${encodeURIComponent(entry.fileName)}` });
+    }
+    if (pathname === '/api/cast-library/from-character' && method === 'POST') {
+      const body = await readBody(req);
+      const p = getProject(String(body?.projectId || ''));
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      const ch = (p.characters || []).find((c) => c.id === body?.charId);
+      if (!ch || !ch.avatarPath) return sendJson(res, 400, { error: 'Nhân vật này chưa có ảnh mặt để lưu vào kho.' });
+      const srcPath = path.join(STORAGE_DIR, p.id, ch.avatarPath);
+      if (!fs.existsSync(srcPath)) return sendJson(res, 404, { error: 'Không tìm thấy file ảnh nhân vật.' });
+      const ext = path.extname(ch.avatarPath) || '.png';
+      const fileName = `cast_${Date.now()}_${crypto.randomBytes(3).toString('hex')}${ext}`;
+      fs.mkdirSync(CAST_DIR, { recursive: true });
+      fs.copyFileSync(srcPath, path.join(CAST_DIR, fileName));
+      const entry = addCastLibraryEntry({
+        name: String(body?.name || ch.name || 'Nhân vật mẫu').trim(),
+        gender: body?.gender || ch.gender || 'female',
+        styleTag: String(body?.styleTag || p.visualProfileLabel || '3D Trung Quốc').trim(),
+        fileName
+      });
+      return sendJson(res, 201, { ...entry, imageUrl: `/cast-assets/${encodeURIComponent(entry.fileName)}` });
+    }
+    const castDelMatch = pathname.match(/^\/api\/cast-library\/([^/]+)$/);
+    if (castDelMatch && method === 'DELETE') {
+      const ok = deleteCastLibraryEntry(castDelMatch[1]);
+      return sendJson(res, ok ? 200 : 404, { ok });
+    }
+
     // Projects CRUD
     if (pathname === '/api/projects' && method === 'GET') {
       return sendJson(res, 200, { projects: listProjects().map(enrichProject) });
@@ -858,6 +962,41 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, enrichProject(saved));
     }
 
+    // Apply a saved face from Cast Library to a single character (100% opt-in!)
+    const applyCastMatch = pathname.match(/^\/api\/projects\/([^/]+)\/characters\/([^/]+)\/apply-cast$/);
+    if (applyCastMatch && method === 'POST') {
+      const [, id, charId] = applyCastMatch;
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      if (isProjectRunning(id)) return sendJson(res, 409, { error: 'Phim đang chạy, hãy chờ xong bước hiện tại.' });
+      const body = await readBody(req);
+      const castEntry = listCastLibrary().find((it) => it.id === body?.castId);
+      if (!castEntry) return sendJson(res, 404, { error: 'Không tìm thấy ảnh mặt trong Kho.' });
+      const srcPath = path.join(CAST_DIR, castEntry.fileName);
+      if (!fs.existsSync(srcPath)) return sendJson(res, 404, { error: 'File ảnh trong Kho không còn tồn tại.' });
+
+      const chars = Array.isArray(p.characters) ? [...p.characters] : [];
+      const cIdx = chars.findIndex((c) => c.id === charId);
+      if (cIdx === -1) return sendJson(res, 404, { error: 'Không tìm thấy nhân vật.' });
+      const ext = path.extname(castEntry.fileName) || '.png';
+      const dir = path.join(STORAGE_DIR, id);
+      fs.mkdirSync(dir, { recursive: true });
+      const safeCharId = String(charId).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || String(cIdx);
+      const fileName = `char_${safeCharId}_cast_${Date.now()}${ext}`;
+      fs.copyFileSync(srcPath, path.join(dir, fileName));
+
+      chars[cIdx] = { ...chars[cIdx], avatarPath: fileName, isMain: true };
+      const nextLocked = Array.isArray(p.lockedCharacters)
+        ? p.lockedCharacters.map((lc) => (lc.id === charId ? { ...lc, avatarPath: fileName } : lc))
+        : p.lockedCharacters;
+      const saved = saveProject({
+        ...p,
+        characters: chars,
+        ...(Array.isArray(nextLocked) ? { lockedCharacters: nextLocked } : {})
+      });
+      return sendJson(res, 200, enrichProject(saved));
+    }
+
     // Create sequel episode keeping the exact cast & portraits (0 portrait image tokens)
     const sequelMatch = pathname.match(/^\/api\/projects\/([^/]+)\/sequel$/);
     if (sequelMatch && method === 'POST') {
@@ -1126,6 +1265,14 @@ const server = http.createServer(async (req, res) => {
       if (!fullPath) return sendJson(res, 403, { error: 'Đường dẫn không hợp lệ.' });
       const slug = `ai-drama-${id.slice(0, 8)}.${kind}`;
       return serveFileWithRange(req, res, fullPath, slug);
+    }
+
+    // Serve Cast Library images from assets/cast
+    if (pathname.startsWith('/cast-assets/') && method === 'GET') {
+      const rel = decodeURIComponent(pathname.slice('/cast-assets/'.length));
+      const fullPath = safeJoin(CAST_DIR, rel);
+      if (!fullPath) return sendJson(res, 403, { error: 'Đường dẫn không hợp lệ.' });
+      return serveFileWithRange(req, res, fullPath);
     }
 
     // Serve generated media from D:\ai-drama-studio\storage
