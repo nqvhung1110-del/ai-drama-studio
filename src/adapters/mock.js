@@ -35,8 +35,9 @@ export function getStylePalette(style) {
 
 export function generateMockStoryboard({ idea, style = 'drama', duration = 20, dialogueLang = 'vi' }) {
   const palette = getStylePalette(style);
-  const shotCount = duration <= 15 ? 4 : duration <= 20 ? 5 : 6;
-  const perShot = Number((duration / shotCount).toFixed(1));
+  const effDur = Number(duration) > 0 ? Number(duration) : 30;
+  const shotCount = effDur <= 15 ? 4 : effDur <= 20 ? 5 : 6;
+  const perShot = Number((effDur / shotCount).toFixed(1));
   const title = makeShortTitle(idea, style);
 
   const characters = [

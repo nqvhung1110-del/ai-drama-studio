@@ -19,8 +19,9 @@ import {
   getSettings
 } from './src/store.js';
 import { checkFfmpegAvailable, normalizeVideoClip } from './src/media/ffmpeg.js';
-import { checkComfyuiHealth } from './src/adapters/media.js';
+import { checkComfyuiHealth, checkForgeHealth, renderForgeTestImage } from './src/adapters/media.js';
 import { checkMotionServerHealth, pickShotMotionMode, buildMotionPrompt, resolveMotionPreset } from './src/adapters/lipsync.js';
+import { translateShotDirectionVi } from './src/adapters/llm.js';
 import { bridgeStatus, pollJob, pingBridge, completeJob, failJob } from './src/adapters/bridge.js';
 import { startAutoPilot, startResumeProject, startRerollShot, startReassemble, startAnimateExistingProject, startAnimateSingleShot, isProjectRunning } from './src/pipeline.js';
 
@@ -265,6 +266,17 @@ const server = http.createServer(async (req, res) => {
       const body = await readBody(req);
       return sendJson(res, 200, saveSettings(body));
     }
+    if (pathname === '/api/forge/ping' && method === 'GET') {
+      const settings = getSettings();
+      const target = urlObj.searchParams.get('url') || settings.forgeUrl;
+      return sendJson(res, 200, await checkForgeHealth(target));
+    }
+    if (pathname === '/api/forge/test-render' && method === 'POST') {
+      const body = await readBody(req);
+      const merged = { ...getSettings(), ...(body || {}) };
+      const result = await renderForgeTestImage(merged);
+      return sendJson(res, 200, result);
+    }
     if (pathname === '/api/comfyui/ping' && method === 'GET') {
       const settings = getSettings();
       const target = urlObj.searchParams.get('url') || settings.comfyuiUrl;
@@ -322,7 +334,7 @@ const server = http.createServer(async (req, res) => {
       const idea = String(body.idea || '').trim();
       if (!idea) return sendJson(res, 400, { error: 'Vui lòng nhập ý tưởng phim.' });
       const settings = getSettings();
-      const duration = [15, 20, 30, 45, 60].includes(Number(body.duration))
+      const duration = [0, 15, 20, 30, 45, 60, 90].includes(Number(body.duration))
         ? Number(body.duration)
         : settings.defaultDuration;
       const style = ['drama', 'action', 'horror', 'romance'].includes(body.style)
@@ -373,13 +385,138 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    // Update shot subtitle/motion/duration
+    // Add a new shot (insert after afterShotId or append at end) — supports Vietnamese direction auto-translation
+    const shotAddMatch = pathname.match(/^\/api\/projects\/([^/]+)\/shots$/);
+    if (shotAddMatch && method === 'POST') {
+      const id = shotAddMatch[1];
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      if (isProjectRunning(id)) return sendJson(res, 409, { error: 'Phim đang chạy, hãy chờ hoàn tất rồi thêm cảnh.' });
+      const body = await readBody(req);
+      const settings = getSettings();
+      const shots = [...(p.shots || [])];
+      const afterIdx = body.afterShotId ? shots.findIndex((s) => s.id === body.afterShotId) : shots.length - 1;
+      const insertAt = afterIdx >= 0 ? afterIdx + 1 : shots.length;
+      const refShot = shots[Math.max(0, Math.min(shots.length - 1, afterIdx >= 0 ? afterIdx : shots.length - 1))] || {};
+      const firstChar = (p.characters || [])[0];
+      const visualNoteVi = String(body.visualNoteVi || 'Cận cảnh phản ứng ánh mắt nhân vật trong cùng bối cảnh, hậu cảnh mờ sâu có đèn và NPC').trim();
+      const motionNoteVi = String(body.motionNoteVi || 'Lúc đầu ánh mắt khựng lại, sau đó chớp mắt chậm và khẽ thay đổi nét mặt tự nhiên, tóc lay nhẹ').trim();
+      const dlgText = String(body.subtitleText || body.dialogueText || '').trim();
+      const isSilent = !dlgText;
+      const translated = await translateShotDirectionVi({
+        visualNoteVi,
+        motionNoteVi,
+        shot: {
+          characterIds: refShot.characterIds || (firstChar ? [firstChar.id] : []),
+          speakerPosition: body.speakerPosition || refShot.speakerPosition || 'center',
+          emotion: body.emotion || 'calm',
+          cameraType: body.cameraType || 'Cận cảnh'
+        },
+        project: p,
+        settings
+      });
+      const newShot = {
+        id: crypto.randomUUID(),
+        orderIndex: insertAt,
+        durationSec: Number.isFinite(Number(body.durationSec)) ? Math.max(1.5, Math.min(10, Number(body.durationSec))) : 3.5,
+        cameraType: String(body.cameraType || 'Cận cảnh').trim(),
+        sceneContext: refShot.sceneContext || '',
+        motionEffect: ['zoom_in', 'zoom_out', 'pan_left', 'pan_right', 'shake'].includes(body.motionEffect) ? body.motionEffect : 'zoom_in',
+        sfx: ['boom', 'whoosh', 'hit'].includes(body.sfx) ? body.sfx : 'whoosh',
+        emotion: ['angry', 'cold', 'calm', 'shocked', 'smug', 'sad', 'cry', 'fear', 'whisper', 'happy'].includes(body.emotion) ? body.emotion : 'calm',
+        isSilent,
+        bgColor: refShot.bgColor || '#0f172a',
+        accentColor: refShot.accentColor || '#f59e0b',
+        characterIds: Array.isArray(refShot.characterIds) && refShot.characterIds.length > 0
+          ? [...refShot.characterIds]
+          : (firstChar ? [firstChar.id] : []),
+        speakerName: isSilent ? '' : (refShot.speakerName || firstChar?.name || ''),
+        speakerPosition: ['left', 'right', 'center', 'auto'].includes(body.speakerPosition) ? body.speakerPosition : 'center',
+        narrativeBeat: String(body.narrativeBeat || visualNoteVi).trim(),
+        visualNoteVi,
+        motionNoteVi,
+        visualPrompt: translated.visualPrompt || refShot.visualPrompt || 'Close-up reaction shot, cinematic 9:16 depth',
+        actionBeat: '',
+        motionPrompt: translated.motionPrompt || 'subtle natural facial expression shift, soft eye blink, organic breathing',
+        dialogueText: dlgText,
+        subtitleText: dlgText,
+        status: 'pending',
+        imagePath: null,
+        clipPath: null,
+        takeNumber: 1
+      };
+      shots.splice(insertAt, 0, newShot);
+      const reindexed = shots.map((s, idx) => ({ ...s, orderIndex: idx }));
+      return sendJson(res, 201, enrichProject(saveProject({ ...p, shots: reindexed })));
+    }
+
+    // Move shot up/down
+    const shotMoveMatch = pathname.match(/^\/api\/projects\/([^/]+)\/shots\/([^/]+)\/move$/);
+    if (shotMoveMatch && method === 'POST') {
+      const [, id, shotId] = shotMoveMatch;
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      if (isProjectRunning(id)) return sendJson(res, 409, { error: 'Phim đang chạy, hãy chờ hoàn tất.' });
+      const body = await readBody(req);
+      const shots = [...(p.shots || [])];
+      const idx = shots.findIndex((s) => s.id === shotId);
+      if (idx === -1) return sendJson(res, 404, { error: 'Không tìm thấy cảnh quay.' });
+      const dir = body.direction === 'up' ? -1 : 1;
+      const target = idx + dir;
+      if (target >= 0 && target < shots.length) {
+        [shots[idx], shots[target]] = [shots[target], shots[idx]];
+      }
+      const reindexed = shots.map((s, i) => ({ ...s, orderIndex: i }));
+      return sendJson(res, 200, enrichProject(saveProject({ ...p, shots: reindexed })));
+    }
+
+    // Delete a single shot
+    const shotDelMatch = pathname.match(/^\/api\/projects\/([^/]+)\/shots\/([^/]+)$/);
+    if (shotDelMatch && method === 'DELETE') {
+      const [, id, shotId] = shotDelMatch;
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      if (isProjectRunning(id)) return sendJson(res, 409, { error: 'Phim đang chạy, hãy chờ hoàn tất.' });
+      if ((p.shots || []).length <= 1) {
+        return sendJson(res, 400, { error: 'Phim cần giữ lại ít nhất 1 cảnh quay.' });
+      }
+      const shots = p.shots.filter((s) => s.id !== shotId).map((s, i) => ({ ...s, orderIndex: i }));
+      return sendJson(res, 200, enrichProject(saveProject({ ...p, shots })));
+    }
+
+    // Update shot subtitle/motion/duration/Vietnamese visual & motion direction
     const shotPatchMatch = pathname.match(/^\/api\/projects\/([^/]+)\/shots\/([^/]+)$/);
     if (shotPatchMatch && method === 'PATCH') {
       const [, id, shotId] = shotPatchMatch;
       const p = getProject(id);
       if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
       const body = await readBody(req);
+      const settings = getSettings();
+      const targetShot = (p.shots || []).find((s) => s.id === shotId);
+      if (!targetShot) return sendJson(res, 404, { error: 'Không tìm thấy cảnh quay.' });
+
+      const nextVisualVi = typeof body.visualNoteVi === 'string' ? body.visualNoteVi.trim() : (targetShot.visualNoteVi || '');
+      const nextMotionVi = typeof body.motionNoteVi === 'string' ? body.motionNoteVi.trim() : (targetShot.motionNoteVi || '');
+      const viVisualChanged = typeof body.visualNoteVi === 'string' && nextVisualVi && nextVisualVi !== (targetShot.visualNoteVi || '');
+      const viMotionChanged = typeof body.motionNoteVi === 'string' && nextMotionVi && nextMotionVi !== (targetShot.motionNoteVi || '');
+
+      let translated = {};
+      if (viVisualChanged || viMotionChanged || body.translateFromVi === true) {
+        translated = await translateShotDirectionVi({
+          visualNoteVi: viVisualChanged || body.translateFromVi ? nextVisualVi : '',
+          motionNoteVi: viMotionChanged || body.translateFromVi ? nextMotionVi : '',
+          shot: {
+            ...targetShot,
+            speakerPosition: body.speakerPosition || targetShot.speakerPosition,
+            emotion: body.emotion || targetShot.emotion,
+            cameraType: body.cameraType || targetShot.cameraType
+          },
+          project: p,
+          settings
+        });
+      }
+
+      const VALID_EMOTIONS = ['angry', 'cold', 'calm', 'shocked', 'smug', 'sad', 'cry', 'fear', 'whisper', 'happy'];
       const shots = p.shots.map((s) => {
         if (s.id !== shotId) return s;
         const nextMotion = ['zoom_in', 'zoom_out', 'pan_left', 'pan_right', 'shake'].includes(body.motionEffect)
@@ -393,16 +530,22 @@ const server = http.createServer(async (req, res) => {
         const nextDlg = typeof body.dialogueText === 'string'
           ? body.dialogueText.trim()
           : (subChanged && p.dialogueLang !== 'en' ? nextSub : s.dialogueText);
+        const nextIsSilent = !nextDlg && !nextSub;
         const dlgChanged = nextDlg !== s.dialogueText;
         const visualChanged = nextMotion !== s.motionEffect || nextDuration !== s.durationSec;
-        const nextEmotion = ['angry', 'cold', 'calm', 'shocked', 'smug', 'sad'].includes(body.emotion)
+        const nextEmotion = VALID_EMOTIONS.includes(body.emotion)
           ? body.emotion
           : s.emotion;
         const nextPos = ['left', 'right', 'center', 'auto'].includes(body.speakerPosition)
           ? body.speakerPosition
           : (s.speakerPosition || 'auto');
         const nextBeat = typeof body.narrativeBeat === 'string' ? body.narrativeBeat.trim() : s.narrativeBeat;
-        const nextMotionPrompt = typeof body.motionPrompt === 'string' ? body.motionPrompt.trim() : s.motionPrompt;
+        const nextVisualPrompt = translated.visualPrompt
+          ? translated.visualPrompt
+          : (typeof body.visualPrompt === 'string' && body.visualPrompt.trim() ? body.visualPrompt.trim() : s.visualPrompt);
+        const nextMotionPrompt = translated.motionPrompt
+          ? translated.motionPrompt
+          : (typeof body.motionPrompt === 'string' ? body.motionPrompt.trim() : s.motionPrompt);
         const rawG = Number(body.motionGuidance);
         const nextGuidance = body.motionGuidance === '' || body.motionGuidance === null
           ? null
@@ -412,12 +555,16 @@ const server = http.createServer(async (req, res) => {
           ...s,
           subtitleText: nextSub,
           dialogueText: nextDlg,
+          isSilent: nextIsSilent,
           cameraType: typeof body.cameraType === 'string' ? body.cameraType.trim() : s.cameraType,
           motionEffect: nextMotion,
           sfx: ['boom', 'whoosh', 'hit'].includes(body.sfx) ? body.sfx : s.sfx,
           emotion: nextEmotion,
           speakerPosition: nextPos,
           narrativeBeat: nextBeat,
+          visualNoteVi: nextVisualVi,
+          motionNoteVi: nextMotionVi,
+          visualPrompt: nextVisualPrompt,
           motionPrompt: nextMotionPrompt,
           motionGuidance: nextGuidance,
           durationSec: nextDuration,
@@ -425,7 +572,10 @@ const server = http.createServer(async (req, res) => {
           needsVoiceRerender: Boolean(s.needsVoiceRerender || dlgChanged || emoChanged)
         };
       });
-      return sendJson(res, 200, enrichProject(saveProject({ ...p, shots })));
+      return sendJson(res, 200, {
+        ...enrichProject(saveProject({ ...p, shots })),
+        translatedBy: translated.translatedBy || null
+      });
     }
 
     // Upload custom MP4 clip for a single shot (e.g. from Colab / Kling / Hailuo)
@@ -513,10 +663,11 @@ const server = http.createServer(async (req, res) => {
         idea,
         episodeNumber: epNum,
         parentProjectId: prevId,
+        baseSeed: Number.isInteger(prev.baseSeed) ? prev.baseSeed : (100000000 + Math.floor(Math.random() * 1900000000)),
         previousLogline: prev.logline || prev.idea || '',
         lockedCharacters: lockedChars,
         style: prev.style || 'drama',
-        duration: [15, 20, 30, 45, 60].includes(Number(body.duration)) ? Number(body.duration) : (prev.duration || 20),
+        duration: [0, 15, 20, 30, 45, 60, 90].includes(Number(body.duration)) ? Number(body.duration) : (prev.duration ?? 20),
         dialogueLang: prev.dialogueLang || 'vi',
         mode: prev.mode || getSettings().mode || 'api',
         status: 'queued',
@@ -529,6 +680,49 @@ const server = http.createServer(async (req, res) => {
       });
       startAutoPilot(project.id);
       return sendJson(res, 202, enrichProject(project));
+    }
+
+    // Cleanup unused temporary / old take files inside a project folder (keeps final.mp4, portraits, active shot files)
+    const cleanupMatch = pathname.match(/^\/api\/projects\/([^/]+)\/cleanup$/);
+    if (cleanupMatch && method === 'POST') {
+      const id = cleanupMatch[1];
+      const p = getProject(id);
+      if (!p) return sendJson(res, 404, { error: 'Không tìm thấy dự án.' });
+      if (isProjectRunning(id)) return sendJson(res, 409, { error: 'Phim đang chạy, hãy chờ hoàn tất rồi dọn file.' });
+      const dir = path.join(STORAGE_DIR, id);
+      if (!fs.existsSync(dir)) return sendJson(res, 200, { ok: true, deletedCount: 0, freedBytes: 0, freedMB: 0 });
+
+      const keep = new Set();
+      if (p.outputVideo) keep.add(path.basename(p.outputVideo));
+      if (p.outputSrt) keep.add(path.basename(p.outputSrt));
+      for (const c of (p.characters || [])) {
+        if (c.avatarPath) keep.add(path.basename(c.avatarPath));
+      }
+      for (const s of (p.shots || [])) {
+        if (s.imagePath) keep.add(path.basename(s.imagePath));
+        if (s.clipPath) keep.add(path.basename(s.clipPath));
+        if (s.voicePath) keep.add(path.basename(s.voicePath));
+      }
+
+      let deletedCount = 0;
+      let freedBytes = 0;
+      for (const name of fs.readdirSync(dir)) {
+        if (keep.has(name)) continue;
+        const fp = path.join(dir, name);
+        try {
+          const st = fs.statSync(fp);
+          if (!st.isFile()) continue;
+          fs.unlinkSync(fp);
+          deletedCount++;
+          freedBytes += st.size;
+        } catch { /* ignore locked file */ }
+      }
+      return sendJson(res, 200, {
+        ok: true,
+        deletedCount,
+        freedBytes,
+        freedMB: Number((freedBytes / (1024 * 1024)).toFixed(2))
+      });
     }
 
     // Resume project from where it stopped (keeps already generated script, portraits, voice, and images)

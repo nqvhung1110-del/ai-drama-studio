@@ -4,7 +4,7 @@ import { generateMockStoryboard, getStylePalette } from './mock.js';
 
 const MOTION_EFFECTS = ['zoom_in', 'zoom_out', 'pan_left', 'pan_right', 'shake'];
 const SFX_TYPES = ['boom', 'whoosh', 'hit'];
-const EMOTION_TYPES = ['angry', 'cold', 'calm', 'shocked', 'smug', 'sad'];
+const EMOTION_TYPES = ['angry', 'cold', 'calm', 'shocked', 'smug', 'sad', 'cry', 'fear', 'whisper', 'happy'];
 const SPEAKER_POSITIONS = ['left', 'right', 'center'];
 const CHAR_COLORS = ['#38bdf8', '#f472b6', '#fbbf24', '#34d399', '#a78bfa', '#fb7185'];
 
@@ -17,59 +17,104 @@ function extractJson(text) {
   if (start === -1 || end === -1 || end <= start) {
     throw new Error('AI không trả về dữ liệu JSON hợp lệ.');
   }
-  return JSON.parse(candidate.slice(start, end + 1));
+  const rawSlice = candidate.slice(start, end + 1);
+  try {
+    return JSON.parse(rawSlice);
+  } catch {
+    // Vá dấu phẩy thừa khi kịch bản dài 12-18 cảnh bị LLM sinh dư dấu phẩy trước ] hoặc }
+    const cleaned = rawSlice.replace(/,\s*([}\]])/g, '$1');
+    return JSON.parse(cleaned);
+  }
 }
 
-function buildSystemPrompt({ style, duration, dialogueLang }) {
-  const shotCount = duration <= 15 ? 4 : duration <= 20 ? 5 : duration <= 30 ? 7 : duration <= 45 ? 9 : 12;
-  const perShot = Number((duration / shotCount).toFixed(1));
-  const langLabel = dialogueLang === 'en' ? 'tiếng Anh tự nhiên' : 'tiếng Việt tự nhiên';
+function resolveTargetShotPlan(duration, idea = '') {
+  const d = Number(duration);
+  if (d === 0) {
+    // Chế độ Tự do / Mở rộng: không gói gọn ép cảnh — tự bung 10-18 khung hình theo độ dài đoạn tâm ý!
+    const ideaLen = String(idea || '').trim().length;
+    const minShots = ideaLen >= 220 ? 12 : 10;
+    const maxShots = ideaLen >= 350 ? 18 : 15;
+    return {
+      isFreeform: true,
+      minShots,
+      maxShots,
+      shotCountLabel: `từ ${minShots} đến ${maxShots} cảnh mở rộng tự do (tuyệt đối KHÔNG gói gọn hay cắt xén diễn biến, cứ bung đủ số khung hình cần thiết để tả trọn tâm ý)`,
+      perShot: 4.0
+    };
+  }
+  const shotCount = d <= 15 ? 4 : d <= 20 ? 5 : d <= 30 ? 7 : d <= 45 ? 10 : d <= 60 ? 13 : 18;
+  return {
+    isFreeform: false,
+    minShots: shotCount,
+    maxShots: shotCount,
+    shotCountLabel: `đúng ${shotCount} cảnh liên mạch (hoặc tối đa ${shotCount + 2} cảnh nếu đoạn tâm ý cần thêm cảnh thở/phản ứng để mạch truyện tự nhiên)`,
+    perShot: Number(Math.max(2.5, Math.min(5.0, d / shotCount)).toFixed(1))
+  };
+}
 
-  return `Bạn là đạo diễn + biên kịch tiểu thuyết phim ngắn dọc 9:16 (Reels/TikTok) đẳng cấp điện ảnh.
-Người dùng sẽ chỉ đưa ra ý tưởng ĐẠI KHÁI. Nhiệm vụ của bạn là TỰ MỞ RỘNG thành kịch bản chi tiết, sắc nét như viết truyện rồi xuất đúng cấu trúc JSON sau (không thêm văn bản ngoài JSON):
+function buildSystemPrompt({ style, duration, dialogueLang, idea = '' }) {
+  const plan = resolveTargetShotPlan(duration, idea);
+  const langLabel = dialogueLang === 'en' ? 'tiếng Anh tự nhiên' : 'tiếng Việt đời thực, tự nhiên';
+
+  return `Bạn là đạo diễn điện ảnh + biên kịch phim ngắn dọc 9:16 đẳng cấp cao.
+Người dùng sẽ gửi 1 đoạn TÂM Ý / Ý TƯỞNG. Nhiệm vụ của bạn là PHÁT TRIỂN THÀNH KỊCH BẢN MỞ RỘNG GIÀU NGỮ CẢNH, ĐẦY ĐỦ CẢNH VẬT XUNG QUANH, NPC, DIỄN BIẾN HỢP LÍ, LỜI THOẠI TỰ NHIÊN & ANIMATION KHỚP TỪNG NHỊP rồi xuất đúng cấu trúc JSON sau (không thêm văn bản ngoài JSON):
 {
   "title": "Tiêu đề ngắn hấp dẫn (<= 45 ký tự)",
-  "logline": "Tóm tắt kịch tính 1-2 câu",
-  "sceneSetting": "Mô tả bối cảnh chung CỐ ĐỊNH và giàu chi tiết thị giác cho toàn bộ các cảnh bằng tiếng Anh (kiến trúc, vật liệu, nguồn sáng, màu sắc, không khí) để phim đồng nhất 100%",
+  "logline": "Tóm tắt diễn biến kịch tính 1-2 câu",
+  "sceneSetting": "Mô tả tổng thể thế giới & bối cảnh chính GIÀU CHI TIẾT 3 LỚP bằng tiếng Anh: kiến trúc, nhà cửa/nội thất, đường phố/xe cộ, nguồn sáng (ánh nắng xiên, đèn đường, đèn trần, neon), thời tiết/gió, và các NPC quần chúng xung quanh (đồng nghiệp, bảo vệ, khách bàn bên, người đi đường...)",
   "characters": [
     {
       "name": "Tên nhân vật",
-      "role": "Vai trò & vị thế quyền lực ngắn",
+      "role": "Vai trò & vị thế xã hội ngắn",
       "gender": "male | female",
       "voiceRole": "lead_male | lead_female | deep_male | young_female",
-      "appearance": "Mô tả ngoại hình CỐ ĐỊNH bằng tiếng Anh: tuổi (25+), đường nét khuôn mặt, kiểu tóc, màu mắt, trang phục & phụ kiện đặc trưng để vẽ đồng nhất qua mọi cảnh"
+      "isMain": true,
+      "outfit": "Trang phục & phụ kiện CỐ ĐỊNH bằng tiếng Anh (vd: tailored charcoal wool blazer over white silk blouse, minimalist silver wristwatch) — giữ y nguyên 100% xuyên suốt mọi cảnh",
+      "appearance": "Mô tả ngoại hình CỐ ĐỊNH bằng tiếng Anh: tuổi (25+), đường nét khuôn mặt, kiểu tóc, màu mắt để vẽ đồng nhất qua mọi cảnh"
     }
   ],
   "shots": [
     {
-      "durationSec": ${perShot},
-      "cameraType": "Loại góc máy tiếng Việt (vd: Cận cảnh, Toàn cảnh, Qua vai, Trung cảnh)",
+      "durationSec": ${plan.perShot},
+      "cameraType": "Loại góc máy tiếng Việt (vd: Toàn cảnh thiết lập, Trung cảnh đối thoại, Qua vai, Cận cảnh ánh mắt, Phản ứng NPC)",
+      "sceneContext": "Bối cảnh cụ thể của RIÊNG cảnh này bằng tiếng Anh (có thể giữ cùng phòng hoặc di chuyển tự nhiên sang hành lang, sảnh lớn, cửa kính, đường phố có xe cộ & NPC xung quanh)",
       "motionEffect": "zoom_in | zoom_out | pan_left | pan_right | shake",
       "sfx": "boom | whoosh | hit",
-      "emotion": "angry | cold | calm | shocked | smug | sad",
+      "emotion": "angry | cold | calm | shocked | smug | sad | cry | fear | whisper | happy",
+      "isSilent": false,
       "speakerIndex": 0,
       "speakerPosition": "left | right | center",
       "characterIndices": [0, 1],
-      "narrativeBeat": "Mô tả tiểu thuyết ngắn bằng tiếng Việt (1-2 câu): tả hành động vật lý, vi biểu cảm, ánh mắt, thế cờ quyền lực giữa các nhân vật (Show, don't tell)",
-      "visualPrompt": "Prompt hình ảnh điện ảnh dọc 9:16 bằng tiếng Anh, giữ đúng sceneSetting, ghi RÕ vị trí trái/phải/giữa của người nói khớp với speakerPosition, tư thế mở đầu, ánh mắt, khung hình dọc không cắt mất đầu/mặt",
-      "actionBeat": "Chuỗi động tác vật lý cụ thể bằng tiếng Anh CHỈ dùng cử chỉ cơ thể hoặc đạo cụ ĐÃ CẦM SẴN trong visualPrompt (vd: crosses arms coldly, points finger sharply, raises chin while glaring)",
-      "motionPrompt": "Mô tả CHỈ HÀNH ĐỘNG & DIỄN XUẤT bằng tiếng Anh (<= 32 từ) cho Wan2.1 I2V: cử chỉ tay/đầu tự nhiên, vi biểu cảm mắt/mày, mở miệng nói rõ ràng, phản ứng của người nghe, camera êm (TUYỆT ĐỐI KHÔNG tự mọc thêm đồ vật mới không có trong visualPrompt)",
-      "dialogueText": "Câu thoại sắc bén có tầng nghĩa (${langLabel}), cấm thoại giải thích hộ",
-      "subtitleText": "Phụ đề tiếng Việt ngắn gọn, tự nhiên, <= 14 từ"
+      "narrativeBeat": "Mô tả tiểu thuyết ngắn bằng tiếng Việt (1-2 câu): tả hành động vật lý, sự chuyển biến nét mặt, ánh mắt, phản ứng của NPC xung quanh và tiến triển hợp lí từ cảnh trước (Show, don't tell)",
+      "visualNoteVi": "Tóm tắt ngắn bằng tiếng Việt (1 câu) về bối cảnh, góc máy, vị trí nhân vật & NPC trong cảnh này để người dùng dễ đọc và sửa bằng tiếng Việt",
+      "visualPrompt": "Prompt hình ảnh điện ảnh dọc 9:16 bằng tiếng Anh CÓ 3 LỚP CHIỀU SÂU RÕ RỆT: (1) tiền cảnh, (2) nhân vật đặt RÕ trái/phải/giữa khớp speakerPosition + hướng ánh mắt đúng quy tắc 180 độ (người bên trái nhìn sang phải, người bên phải nhìn sang trái), (3) toàn bộ cảnh vật xung quanh sống động (nhà cửa, cửa kính, ánh nắng/đèn đóm, xe cộ, cây cối và NPC quần chúng đang nhìn/xì xào/sinh hoạt ở hậu cảnh), không cắt mất đầu/mặt",
+      "actionBeat": "Chuỗi động tác vật lý cụ thể bằng tiếng Anh CHỈ dùng cử chỉ cơ thể hoặc đạo cụ ĐÃ CẦM SẴN trong visualPrompt (vd: freezes mid-step, shifts eyes slowly toward speaker, clenches fingers slightly)",
+      "motionPrompt": "Mô tả CHUYỂN BIẾN NÉT MẶT 2 NHỊP & ANIMATION TỰ NHIÊN bằng tiếng Anh (<= 36 từ) cho Wan2.1 I2V: BẮT BUỘC có sự thay đổi biểu cảm từ đầu đến cuối cảnh (vd: starts composed, blinks once, then eyes narrow and one corner of lips curves subtly), cử chỉ đầu/vai/tay thật tự nhiên + chuyển động môi trường (gió, đèn xe, NPC hậu cảnh). TUYỆT ĐỐI KHÔNG tự mọc thêm đồ vật mới",
+      "dialogueText": "Câu thoại ${langLabel} tự nhiên, khớp hơi thở (6-18 từ), ĐÁP TRỰC TIẾP vào câu/hành động cảnh trước. Nếu là cảnh thiết lập thế giới hoặc cảnh phản ứng im lặng (isSilent=true) thì để chuỗi rỗng \"\"",
+      "subtitleText": "Phụ đề tiếng Việt ngắn gọn khớp dialogueText (<= 16 từ). Nếu isSilent=true thì để chuỗi rỗng \"\""
     }
   ]
 }
 
-[CHẾ ĐỘ TƯ DUY & BÚT PHÁP ĐẠO DIỄN CHUYÊN SÂU]:
-1. Suy luận ngầm trước khi viết: Tự phân tích động cơ thật, điểm yếu, ranh giới tâm lý và thế cờ quyền lực giữa các nhân vật; tính trước ít nhất 1 cú bẻ lái hoặc phản ứng ngoài dự đoán thay vì đi đường thẳng dễ đoán.
-2. Tả hiện trường, cấm giải nghĩa (Show, don't tell): Truyền tải áp lực và tâm lý thuần túy qua hành động vật lý, thần thái, khoảng cách đứng, vi phản xạ (siết tay, nheo mắt, nghiêng cằm, im lặng 1 nhịp) — tuyệt đối không viết lời giải thích cảm xúc.
-3. Đối thoại có tầng nghĩa, cấm NPC thuyết minh: Nhân vật chỉ nói đúng thứ phục vụ lợi ích/tâm cơ thật — biết giấu bài, nói nửa vời hoặc phản đòn lạnh lùng; cấm tự giải thích lai lịch hay thoại làm màu rập khuôn.
-4. Khóa vị trí người nói (speakerPosition): Nếu trong cảnh có 2-3 người, BẮT BUỘC đặt người nói rõ ràng ở bên trái ("left"), bên phải ("right") hoặc chính giữa tiền cảnh ("center") khớp 100% với visualPrompt để AI nhép miệng khóa đúng mặt người nói.
-5. Chống morph bàn tay & đạo cụ cho Wan2.1: Mọi đạo cụ (nhẫn, còng tay, điện thoại, ly rượu, tập hồ sơ...) nếu xuất hiện trong actionBeat/motionPrompt thì BẮT BUỘC đã phải nằm sẵn trên tay nhân vật trong visualPrompt; nếu không, chỉ dùng động tác cơ thể sạch (khoanh tay, chỉ tay, quay đầu, nâng cằm, bước tới, nheo mắt, nhếch môi).
-6. Cấu trúc phim ngắn:
-   - Thể loại: ${style}. Số cảnh: đúng ${shotCount} cảnh liên mạch trong cùng 1 sceneSetting.
-   - Tạo 2-3 nhân vật trưởng thành hư cấu (25+) có ngoại hình & trang phục tương phản rõ.
-   - Cảnh 1 mở hook xung đột ngay trong 2 giây đầu; cảnh cuối khép lại sắc bén tại một biến số mới hoặc cú lật kèo còn bỏ ngỏ (cliffhanger), KHÔNG tóm tắt hay triết lý kết bài.`;
+[BỘ LUẬT ĐẠO DIỄN — TỐI ƯU NGỮ CẢNH, DIỄN BIẾN, LỜI THOẠI & ANIMATION]:
+1. MỞ RỘNG NGỮ CẢNH & CẢNH VẬT TOÀN DIỆN (Không gói gọn):
+   - Bám sát đoạn TÂM Ý của người dùng để xây dựng 1 thế giới thật sự sống: tả rõ không gian xung quanh (nhà cửa, văn phòng kính, đại sảnh, đường phố, bàn ghế, xe cộ chạy qua, ánh nắng/mưa gió, đèn đóm) và **NPC quần chúng cụ thể** (đồng nghiệp liếc nhìn xì xào, bảo vệ, bồi bàn, người qua đường).
+   - Khi câu chuyện cần chuyển không gian (vd: từ ngoài đường xe cộ → bước vào sảnh → đối mặt ở phòng họp) hãy chuyển mượt qua trường sceneContext từng cảnh, không nhốt cứng toàn bộ phim trong 1 góc tường chết.
+2. DIỄN BIẾN NHÂN QUẢ HỢP LÍ & NHỊP THỞ ĐIỆN ẢNH:
+   - Cấm nhảy cóc tình tiết: mỗi cảnh N phải là hệ quả trực tiếp của cảnh N-1 (khơi mào → NPC chú ý → phản ứng nội tâm/ánh mắt → đáp trả → cú bẻ lái).
+   - BẮT BUỘC xen kẽ tự nhiên 1–3 cảnh không thoại (isSilent: true, dialogueText: "") như: Cảnh 1 thiết lập không gian + NPC/xe cộ, hoặc cảnh cận ánh mắt/bàn tay siết chặt giữa cao trào để animation có chiều sâu và nhịp thở như phim thật!
+3. LỜI THOẠI HỢP LÍ & ĐỜI THỰC (Chống thoại robot/sến):
+   - Khóa chặt đại từ xưng hô tiếng Việt nhất quán xuyên suốt phim theo đúng vai vế (anh/em, tôi/cô, cậu/ông, chủ tịch/tôi...) — TUYỆT ĐỐI không đổi xưng hô giữa chừng.
+   - Câu thoại cảnh N+1 phải ăn khớp, đối đáp trực tiếp vào ý hoặc thái độ của cảnh N; cấm nhân vật tự thuyết minh lai lịch hay giải thích những điều người xem đã thấy trên hình.
+4. ANIMATION TỰ NHIÊN, QUY TẮC 180 ĐỘ & CHUYỂN BIẾN NÉT MẶT (Shot / Reverse-Shot):
+   - Khi 2 nhân vật đối thoại qua lại, giữ chuẩn quy tắc 180 độ: Nhân vật A đứng bên trái ("left") nhìn sang phải ↔ Nhân vật B đứng bên phải ("right") nhìn sang trái để cắt cảnh mượt như phim điện ảnh. Sau câu thoại đắt giá của A, chèn cảnh cận phản ứng của B.
+   - Chống đơ AI: motionPrompt KHÔNG BAO GIỜ chỉ tả 1 trạng thái tĩnh, mà phải tả **sự chuyển biến nét mặt trong cảnh** (từ bình tĩnh → khẽ nhíu mày → ánh mắt sắc lại; từ sững sờ → hít sâu → cúi mắt).
+   - Chống morph bàn tay/đạo cụ cho Wan2.1: Mọi đồ vật xuất hiện trong actionBeat/motionPrompt BẮT BUỘC phải có sẵn trên tay trong visualPrompt; nếu không chỉ dùng cử chỉ cơ thể tự nhiên.
+   - Cảnh isSilent: true để dialogueText="" để hệ thống chạy thuần Wan2.1 I2V (không ép nhép miệng khi nhân vật đang im lặng diễn bằng mắt!).
+5. CẤU TRÚC & ĐỘ DÀI:
+   - Thể loại: ${style}. Số cảnh: ${plan.shotCountLabel}.
+   - Tạo 2–4 nhân vật chính (isMain: true, tuổi 25+) có ngoại hình & trang phục (outfit) tương phản rõ; có thể thêm nhân vật phụ/NPC đại diện nếu cần thoại phụ.
+   - Kết cảnh cuối sắc bén tại một hành động đang mở hoặc cú lật kèo còn dư âm, KHÔNG viết đoạn tóm tắt hay triết lý kết bài.`;
 }
 
 function normalizeStoryboard(raw, { idea, style, duration, dialogueLang, lockedCharacters = [] }) {
@@ -79,7 +124,7 @@ function normalizeStoryboard(raw, { idea, style, duration, dialogueLang, lockedC
   const rawChars = hasLocked
     ? lockedCharacters
     : (Array.isArray(raw?.characters) && raw.characters.length > 0
-      ? raw.characters.slice(0, 4)
+      ? raw.characters.slice(0, 6)
       : [{ name: 'Nhân vật chính', role: 'Chính', appearance: 'young adult, cinematic modern outfit' }]);
 
   const characters = rawChars.map((c, idx) => {
@@ -96,6 +141,8 @@ function normalizeStoryboard(raw, { idea, style, duration, dialogueLang, lockedC
       role: String(c?.role || 'Vai phụ').trim(),
       gender,
       voiceRole,
+      isMain: c?.isMain !== false && idx < 4,
+      outfit: String(c?.outfit || '').trim(),
       appearance: String(c?.appearance || 'adult character, cinematic lighting').trim(),
       color: c?.color || CHAR_COLORS[idx % CHAR_COLORS.length],
       avatarPath: c?.avatarPath || null
@@ -108,7 +155,8 @@ function normalizeStoryboard(raw, { idea, style, duration, dialogueLang, lockedC
   }
 
   const sceneSetting = String(raw?.sceneSetting || '').trim();
-  const defaultDur = Number((duration / rawShots.length).toFixed(1));
+  const baseDurRef = Number(duration) > 0 ? Number(duration) : rawShots.length * 4;
+  const defaultDur = Number(Math.max(2.5, Math.min(5.0, baseDurRef / rawShots.length)).toFixed(1));
   const shots = rawShots.map((s, idx) => {
     const spIdx = Number.isInteger(s?.speakerIndex) && characters[s.speakerIndex]
       ? s.speakerIndex
@@ -117,7 +165,7 @@ function normalizeStoryboard(raw, { idea, style, duration, dialogueLang, lockedC
     const rawIndices = Array.isArray(s?.characterIndices)
       ? s.characterIndices.filter((i) => Number.isInteger(i) && characters[i])
       : [];
-    const charIdSet = new Set([speaker.id, ...rawIndices.map((i) => characters[i].id)]);
+    const charIdSet = new Set(rawIndices.length > 0 ? rawIndices.map((i) => characters[i].id) : [speaker.id]);
     const dur = Number(s?.durationSec);
     const motion = MOTION_EFFECTS.includes(s?.motionEffect)
       ? s.motionEffect
@@ -128,31 +176,41 @@ function normalizeStoryboard(raw, { idea, style, duration, dialogueLang, lockedC
       : 'calm';
     const rawPos = String(s?.speakerPosition || '').toLowerCase().trim();
     const speakerPosition = SPEAKER_POSITIONS.includes(rawPos) ? rawPos : 'auto';
-    const sub = String(s?.subtitleText || s?.dialogueText || '...').trim();
-    const dlg = String(s?.dialogueText || sub).trim();
+    const rawDlg = String(s?.dialogueText ?? '').trim();
+    const rawSub = String(s?.subtitleText ?? '').trim();
+    const isSilent = Boolean(s?.isSilent) || (!rawDlg && !rawSub) || (rawDlg === '...' && (!rawSub || rawSub === '...'));
+    const dlg = isSilent ? '' : (rawDlg || rawSub);
+    const sub = isSilent ? '' : (rawSub || rawDlg);
+    if (!isSilent) charIdSet.add(speaker.id);
+    const shotContext = String(s?.sceneContext || '').trim();
+    const effectiveSetting = shotContext || sceneSetting;
     const baseVisual = String(s?.visualPrompt || `${speaker.appearance}, vertical 9:16 cinema`).trim();
-    const visualPrompt = sceneSetting && !baseVisual.toLowerCase().includes(sceneSetting.slice(0, 20).toLowerCase())
-      ? `${baseVisual}. Setting: ${sceneSetting}`
+    const visualPrompt = effectiveSetting && !baseVisual.toLowerCase().includes(effectiveSetting.slice(0, 20).toLowerCase())
+      ? `${baseVisual}. Setting: ${effectiveSetting}`
       : baseVisual;
 
     return {
       id: crypto.randomUUID(),
       orderIndex: idx,
-      durationSec: Number.isFinite(dur) && dur >= 1.5 && dur <= 10 ? Number(dur.toFixed(1)) : Math.max(2, defaultDur),
+      durationSec: Number.isFinite(dur) && dur >= 1.5 && dur <= 10 ? Number(dur.toFixed(1)) : Math.max(2.5, defaultDur),
       cameraType: String(s?.cameraType || 'Trung cảnh').trim(),
+      sceneContext: shotContext,
       motionEffect: motion,
       sfx,
       emotion,
+      isSilent,
       bgColor: palette.colors[idx % palette.colors.length],
       accentColor: palette.accent,
       characterIds: Array.from(charIdSet),
-      speakerName: speaker.name,
+      speakerName: isSilent ? '' : speaker.name,
       speakerPosition,
       narrativeBeat: String(s?.narrativeBeat || '').trim(),
+      visualNoteVi: String(s?.visualNoteVi || s?.narrativeBeat || '').trim(),
+      motionNoteVi: String(s?.motionNoteVi || '').trim(),
       visualPrompt,
       actionBeat: String(s?.actionBeat || '').trim(),
       motionPrompt: String(s?.motionPrompt || '').trim(),
-      dialogueText: dlg || (dialogueLang === 'en' ? '...' : '...'),
+      dialogueText: dlg,
       subtitleText: sub,
       status: 'pending',
       imagePath: null,
@@ -178,7 +236,7 @@ async function callGemini({ settings, systemPrompt, userPrompt }) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(settings.geminiApiKey)}`;
   const res = await fetch(url, {
     method: 'POST',
-    signal: AbortSignal.timeout(90000),
+    signal: AbortSignal.timeout(180000),
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: systemPrompt }] },
@@ -215,7 +273,7 @@ async function callOpenRouter({ settings, systemPrompt, userPrompt }) {
   const model = settings.openrouterModel || 'deepseek/deepseek-chat';
   const res = await fetch('https://openrouter.ai/api/v1/chat/completions', {
     method: 'POST',
-    signal: AbortSignal.timeout(90000),
+    signal: AbortSignal.timeout(180000),
     headers: {
       'Content-Type': 'application/json',
       Authorization: `Bearer ${settings.openrouterApiKey}`
@@ -252,11 +310,11 @@ export async function generateStoryboard({
     return generateMockStoryboard({ idea, style, duration, dialogueLang });
   }
 
-  const systemPrompt = buildSystemPrompt({ style, duration, dialogueLang });
-  let userPrompt = `Ý tưởng phim: ${idea}`;
+  const systemPrompt = buildSystemPrompt({ style, duration, dialogueLang, idea });
+  let userPrompt = `Đoạn tâm ý / ý tưởng phim của người dùng:\n${idea}`;
   if (Array.isArray(lockedCharacters) && lockedCharacters.length > 0) {
     const castList = lockedCharacters
-      .map((c, i) => `  [${i}] ${c.name} (${c.role}, ${c.gender}): ${c.appearance}`)
+      .map((c, i) => `  [${i}] ${c.name} (${c.role}, ${c.gender}): ${c.appearance}${c.outfit ? ` | Outfit: ${c.outfit}` : ''}`)
       .join('\n');
     userPrompt += `\n\n[PHẦN TIẾP THEO — BẮT BUỘC GIỮ NGUYÊN DÀN NHÂN VẬT THEO ĐÚNG THỨ TỰ CHỈ SỐ]:\n${castList}`;
     if (previousLogline) {
@@ -287,4 +345,108 @@ export async function generateStoryboard({
   const raw = await call({ settings, systemPrompt, userPrompt });
 
   return normalizeStoryboard(raw, { idea, style, duration, dialogueLang, lockedCharacters });
+}
+
+function fallbackTranslateViToEn(viText = '', kind = 'visual') {
+  let t = String(viText || '').trim();
+  if (!t) return '';
+  const dict = [
+    [/cận cảnh|cận mặt/gi, 'close-up shot'],
+    [/trung cảnh/gi, 'medium shot'],
+    [/toàn cảnh/gi, 'wide establishing shot'],
+    [/qua vai/gi, 'over-the-shoulder shot'],
+    [/bên trái/gi, 'on the left side looking right'],
+    [/bên phải/gi, 'on the right side looking left'],
+    [/chính giữa/gi, 'in the center foreground'],
+    [/văn phòng/gi, 'luxury modern glass office'],
+    [/cửa kính|cửa sổ/gi, 'floor-to-ceiling glass window'],
+    [/đường phố|phố đêm/gi, 'neon-lit city street at night'],
+    [/xe cộ/gi, 'distant passing cars with glowing headlights'],
+    [/đèn đường|đèn đóm/gi, 'warm glowing streetlamps and bokeh lights'],
+    [/quán cafe|quán cà phê/gi, 'warm cinematic cafe interior'],
+    [/nhà hàng|tiệc/gi, 'upscale restaurant hall with chandeliers'],
+    [/đồng nghiệp|nhân viên/gi, 'blurred background coworkers whispering'],
+    [/người đi đường|khách/gi, 'blurred passersby and guests in background'],
+    [/mưa/gi, 'falling rain streaks and wet reflections'],
+    [/ánh nắng|nắng/gi, 'warm diagonal golden sunbeams with floating dust motes'],
+    [/gió thổi|gió/gi, 'gentle breeze ruffling hair and clothes'],
+    [/lạnh lùng/gi, 'cold icy composed expression'],
+    [/giận dữ|tức giận/gi, 'brows knit fiercely, tense jaw, intense glare'],
+    [/nhếch mép|cười nhạt|cười khẩy/gi, 'subtle knowing smirk, one eyebrow slightly raised'],
+    [/sững sờ|bàng hoàng|sốc/gi, 'eyes widening abruptly in disbelief, lips parting slightly'],
+    [/rơi nước mắt|khóc|buồn/gi, 'eyes glistening with sorrow, trembling lower lip'],
+    [/chớp mắt/gi, 'natural soft eye blinking'],
+    [/quay đầu|ngoái lại/gi, 'slow natural head turn with hair inertia'],
+    [/siết chặt tay|nắm chặt tay/gi, 'subtle clenching fingers with tense posture'],
+    [/khoanh tay/gi, 'crossing arms naturally'],
+    [/nhìn thẳng/gi, 'steady focused gaze'],
+    [/nhìn sang/gi, 'glancing naturally toward the side']
+  ];
+  for (const [re, en] of dict) t = t.replace(re, en);
+  if (kind === 'motion') {
+    return `${t}, organic facial expression transition, natural eye blinking, grounded human body movement, subtle breathing`;
+  }
+  return `${t}, vertical 9:16 cinematic film frame, 3-layer depth of field, lived-in background environment`;
+}
+
+/**
+ * Chuyển mô tả bối cảnh & diễn xuất bằng TIẾNG VIỆT của người dùng thành prompt tiếng Anh chuẩn điện ảnh
+ * cho Forge (visualPrompt) và Wan2.1 (motionPrompt), giữ nguyên trang phục, nhân vật và bối cảnh phim.
+ */
+export async function translateShotDirectionVi({
+  visualNoteVi = '',
+  motionNoteVi = '',
+  shot = {},
+  project = {},
+  settings = {}
+}) {
+  const hasViVisual = Boolean(String(visualNoteVi || '').trim());
+  const hasViMotion = Boolean(String(motionNoteVi || '').trim());
+  if (!hasViVisual && !hasViMotion) return {};
+
+  const mode = project.mode || settings.mode || 'mock';
+  const charsInfo = (project.characters || [])
+    .filter((c) => !shot.characterIds?.length || shot.characterIds.includes(c.id))
+    .map((c) => `- ${c.name} (${c.gender}): ${c.appearance}${c.outfit ? ` | Outfit: ${c.outfit}` : ''}`)
+    .join('\n');
+
+  const sysPrompt = `Bạn là đạo diễn hình ảnh & chuyên gia viết prompt SDXL (Forge) và Wan2.1 I2V.
+Nhiệm vụ: Chuyển chỉ đạo TIẾNG VIỆT của người dùng thành JSON gồm đúng 2 trường tiếng Anh chuẩn điện ảnh (không thêm chữ ngoài JSON):
+{
+  "visualPrompt": "Prompt tiếng Anh chi tiết 3 lớp chiều sâu cho ảnh tĩnh (tiền cảnh + nhân vật đúng vị trí trái/phải/giữa + trang phục gốc + hậu cảnh sống động có kiến trúc/đèn/xe cộ/NPC/ánh nắng)",
+  "motionPrompt": "Prompt tiếng Anh <= 36 từ cho Wan2.1 I2V mô tả CHUYỂN BIẾN NÉT MẶT 2 NHỊP tự nhiên (starts -> shifts), cử chỉ cơ thể có trọng lượng & chuyển động môi trường (gió/đèn/NPC). KHÔNG tự mọc thêm đồ vật mới."
+}`;
+
+  const usrPrompt = [
+    `Bối cảnh chung phim: ${project.sceneSetting || 'modern cinematic setting'}`,
+    charsInfo ? `Nhân vật trong cảnh:\n${charsInfo}` : '',
+    `Vị trí người nói: ${shot.speakerPosition || 'auto'} | Cảm xúc: ${shot.emotion || 'calm'} | Góc máy: ${shot.cameraType || 'Trung cảnh'}`,
+    hasViVisual ? `Yêu cầu hình ảnh/bối cảnh mới (Tiếng Việt): ${visualNoteVi}` : `visualPrompt hiện tại (giữ nguyên hoặc tinh chỉnh nhẹ): ${shot.visualPrompt || ''}`,
+    hasViMotion ? `Yêu cầu diễn xuất/chuyển động mới (Tiếng Việt): ${motionNoteVi}` : `motionPrompt hiện tại: ${shot.motionPrompt || ''}`
+  ].filter(Boolean).join('\n');
+
+  if (mode !== 'mock') {
+    try {
+      const call = settings.llmProvider === 'aistudio' ? callAiStudio
+        : (settings.llmProvider === 'openrouter' && settings.openrouterApiKey) ? callOpenRouter
+        : settings.geminiApiKey ? callGemini
+        : null;
+      if (call) {
+        const res = await call({ settings, systemPrompt: sysPrompt, userPrompt: usrPrompt });
+        return {
+          visualPrompt: hasViVisual && res?.visualPrompt ? String(res.visualPrompt).trim() : undefined,
+          motionPrompt: hasViMotion && res?.motionPrompt ? String(res.motionPrompt).trim() : undefined,
+          translatedBy: 'llm'
+        };
+      }
+    } catch (err) {
+      console.warn('[llm] Dịch prompt tiếng Việt lỗi, dùng fallback cục bộ:', err.message);
+    }
+  }
+
+  return {
+    visualPrompt: hasViVisual ? fallbackTranslateViToEn(visualNoteVi, 'visual') : undefined,
+    motionPrompt: hasViMotion ? fallbackTranslateViToEn(motionNoteVi, 'motion') : undefined,
+    translatedBy: 'fallback'
+  };
 }

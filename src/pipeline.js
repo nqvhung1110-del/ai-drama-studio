@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { getProject, saveProject, getProjectDir, getSettings } from './store.js';
+import { getProject, saveProject, getProjectDir, getSettings, resolveVisualProfile } from './store.js';
 import { generateStoryboard } from './adapters/llm.js';
 import { generateCharacterPortrait, generateShotMedia } from './adapters/media.js';
 import { getStylePalette } from './adapters/mock.js';
@@ -17,8 +17,10 @@ function getShotCharacters(shot, characters) {
 }
 
 function withLooks(shot, characters) {
-  const looks = getShotCharacters(shot, characters).map((c) => `${c.name}: ${c.appearance}`);
-  return { ...shot, characterLooks: looks };
+  const shotChars = getShotCharacters(shot, characters);
+  const looks = shotChars.map((c) => `${c.name}: ${c.appearance}${c.outfit ? `, wearing ${c.outfit}` : ''}`);
+  const outfits = shotChars.map((c) => (c.outfit ? `${c.name} wearing ${c.outfit}` : '')).filter(Boolean);
+  return { ...shot, characterLooks: looks, characterOutfits: outfits };
 }
 
 function getShotRefPaths(shot, characters) {
@@ -68,6 +70,21 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
       const mode = project.mode || settings.mode || 'mock';
       const styleLabel = getStylePalette(project.style).label;
       const projectDir = getProjectDir(projectId);
+      const baseSeed = Number.isInteger(project.baseSeed) && project.baseSeed > 0
+        ? project.baseSeed
+        : (100000000 + Math.floor(Math.random() * 1900000000));
+      const visualProfile = resolveVisualProfile({
+        idea: `${project.idea || ''} ${project.logline || ''}`,
+        style: project.style || 'drama',
+        settings
+      });
+      if (project.baseSeed !== baseSeed || project.visualProfileLabel !== visualProfile.label) {
+        project = updateProject(projectId, {
+          baseSeed,
+          visualProfilePreset: visualProfile.preset,
+          visualProfileLabel: visualProfile.label
+        }) || project;
+      }
 
       // Step 1: Script & Storyboard (bỏ qua nếu resume và đã có kịch bản)
       const hasStoryboard = resume && Array.isArray(project.characters) && project.characters.length > 0 && Array.isArray(project.shots) && project.shots.length > 0;
@@ -98,6 +115,7 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
         project = updateProject(projectId, {
           title: sb.title,
           logline: sb.logline,
+          sceneSetting: sb.sceneSetting || '',
           characters: sb.characters,
           shots: sb.shots,
           progress: {
@@ -135,11 +153,12 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
         });
       }
 
-      // Step 2: Characters (lưu ngay từng nhân vật xong, bỏ qua ảnh đã tồn tại khi resume)
+      // Step 2: Characters (lưu ngay từng nhân vật chính xong, bỏ qua NPC phụ isMain=false hoặc ảnh đã có sẵn)
       const updatedChars = [...(project.characters || [])];
       for (let i = 0; i < updatedChars.length; i++) {
         if (!getProject(projectId)) return;
         const ch = updatedChars[i];
+        if (ch.isMain === false) continue;
         const expectedAvatar = `char_${ch.id}.png`;
         if (fileExistsInDir(projectDir, ch.avatarPath || expectedAvatar)) {
           updatedChars[i] = { ...ch, avatarPath: ch.avatarPath || expectedAvatar };
@@ -155,9 +174,12 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
         });
         const avatarPath = await generateCharacterPortrait({
           character: ch,
+          characterIndex: i,
           projectDir,
           mode,
-          settings
+          settings,
+          visualProfile,
+          baseSeed
         });
         updatedChars[i] = { ...ch, avatarPath };
         project = updateProject(projectId, { characters: updatedChars });
@@ -167,12 +189,13 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
       const updatedShots = [...(project.shots || [])];
       const canOverlapMotion = Boolean(
         mode === 'api' &&
-        settings.imageProvider === 'aistudio' &&
+        settings.imageProvider !== 'fal' &&
         settings.motionServerUrl &&
         String(settings.motionServerUrl).trim() &&
         !settings.reviewBeforeMotion
       );
       let pendingMotionTask = null;
+      let pipelineAborted = false;
 
       const flushPendingMotion = async () => {
         if (!pendingMotionTask) return;
@@ -221,8 +244,9 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
           }
         });
 
-        // 1. Lồng tiếng TTS (bỏ qua nếu file voice đã có sẵn trên ổ đĩa)
-        if (settings.ttsEnabled !== false) {
+        // 1. Lồng tiếng TTS (bỏ qua nếu là cảnh không thoại isSilent hoặc file voice đã có sẵn)
+        const hasSpeechText = !shot.isSilent && Boolean(String(shot.dialogueText || shot.subtitleText || '').replace(/^\.+$/, '').trim());
+        if (settings.ttsEnabled !== false && hasSpeechText) {
           if (resume && hasVoice) {
             const voiceFile = shot.voicePath || defaultVoice;
             const dur = shot.voiceDuration || await getAudioDuration(path.join(projectDir, voiceFile));
@@ -269,8 +293,12 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
             });
           }
         } else {
+          const prevShot = i > 0 ? updatedShots[i - 1] : null;
+          const prevImagePath = prevShot?.imagePath || null;
           media = await generateShotMedia({
             shot: withLooks(shot, updatedChars),
+            prevShot,
+            prevImagePath,
             shotIndex: i,
             totalShots: updatedShots.length,
             style: project.style || 'drama',
@@ -278,7 +306,9 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
             projectDir,
             mode,
             settings,
+            visualProfile,
             referencePaths: getShotRefPaths(shot, updatedChars),
+            baseSeed,
             deferWorkerMotion: canOverlapMotion
           });
           imgPath = media.imagePath;
@@ -297,6 +327,12 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
           const capturedVoiceFull = capturedShot.voicePath ? path.join(projectDir, capturedShot.voicePath) : null;
           const capturedRawName = media.rawVideoName || `shot_${capturedIdx}_${takeTag}_raw.mp4`;
           const capturedRawFull = path.join(projectDir, capturedRawName);
+          const prevDoneShot = capturedIdx > 0 ? updatedShots[capturedIdx - 1] : null;
+          const capturedRefFrame = prevDoneShot?.clipPath && fileExistsInDir(projectDir, prevDoneShot.clipPath)
+            ? path.join(projectDir, prevDoneShot.clipPath)
+            : (prevDoneShot?.imagePath && fileExistsInDir(projectDir, prevDoneShot.imagePath)
+              ? path.join(projectDir, prevDoneShot.imagePath)
+              : null);
 
           pendingMotionTask = (async () => {
             let motionApplied = false;
@@ -308,11 +344,16 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
                 motionMode: settings.motionMode || 'auto',
                 motionQuality: settings.motionQuality || 'balanced',
                 style: project.style || 'drama',
+                visualPreset: visualProfile?.preset || project.visualProfilePreset || settings.stylePreset || '',
+                prevEmotion: prevDoneShot?.emotion || '',
+                sameSpeaker: Boolean(prevDoneShot?.speakerName && capturedShot?.speakerName && prevDoneShot.speakerName === capturedShot.speakerName),
                 shot: capturedShot,
                 imagePath: capturedImgFull,
+                refFramePath: capturedRefFrame,
                 voicePath: capturedVoiceFull,
                 outputPath: capturedRawFull,
                 onProgress: ({ stage, elapsedSec }) => {
+                  if (pipelineAborted) return;
                   updateProject(projectId, {
                     progress: {
                       step: 2,
@@ -354,7 +395,9 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
               motionError,
               status: 'done'
             };
-            updateProject(projectId, { shots: updatedShots });
+            if (!pipelineAborted) {
+              updateProject(projectId, { shots: updatedShots });
+            }
           })();
         } else {
           updatedShots[i] = {
@@ -409,6 +452,8 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
         }
       });
     } catch (err) {
+      pipelineAborted = true;
+      await flushPendingMotion().catch(() => {});
       updateProject(projectId, {
         status: 'error',
         error: err.message || 'Có lỗi xảy ra khi tạo video.',
@@ -420,6 +465,7 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
         }
       });
     } finally {
+      pipelineAborted = true;
       activeJobs.delete(projectId);
     }
   })();
@@ -449,6 +495,21 @@ export function startRerollShot(projectId, shotId) {
       const mode = project.mode || settings.mode || 'mock';
       const styleLabel = getStylePalette(project.style).label;
       const projectDir = getProjectDir(projectId);
+      const baseSeed = Number.isInteger(project.baseSeed) && project.baseSeed > 0
+        ? project.baseSeed
+        : (100000000 + Math.floor(Math.random() * 1900000000));
+      const visualProfile = resolveVisualProfile({
+        idea: `${project.idea || ''} ${project.logline || ''}`,
+        style: project.style || 'drama',
+        settings
+      });
+      if (project.baseSeed !== baseSeed || project.visualProfileLabel !== visualProfile.label) {
+        project = updateProject(projectId, {
+          baseSeed,
+          visualProfilePreset: visualProfile.preset,
+          visualProfileLabel: visualProfile.label
+        }) || project;
+      }
       const idx = project.shots.findIndex((s) => s.id === shotId);
       if (idx === -1) throw new Error('Không tìm thấy cảnh quay.');
 
@@ -468,8 +529,12 @@ export function startRerollShot(projectId, shotId) {
         }
       });
 
+      const prevShot = idx > 0 ? shots[idx - 1] : null;
+      const prevImagePath = prevShot?.imagePath || null;
       const media = await generateShotMedia({
         shot: withLooks(shots[idx], project.characters),
+        prevShot,
+        prevImagePath,
         shotIndex: idx,
         totalShots: shots.length,
         style: project.style || 'drama',
@@ -477,7 +542,9 @@ export function startRerollShot(projectId, shotId) {
         projectDir,
         mode,
         settings,
-        referencePaths: getShotRefPaths(shots[idx], project.characters)
+        visualProfile,
+        referencePaths: getShotRefPaths(shots[idx], project.characters),
+        baseSeed: Number.isInteger(project.baseSeed) ? project.baseSeed : null
       });
 
       const latest = getProject(projectId);
@@ -489,6 +556,9 @@ export function startRerollShot(projectId, shotId) {
         ...mergedShots[latestIdx],
         imagePath: media.imagePath,
         clipPath: media.clipPath,
+        motionApplied: Boolean(media.motionApplied),
+        motionModeUsed: media.motionModeUsed || null,
+        motionError: media.motionError || null,
         status: 'done',
         needsRerender: false
       };
@@ -741,14 +811,25 @@ export function startAnimateExistingProject(projectId) {
         const rawPath = path.join(projectDir, rawName);
         const voicePath = shot.voicePath ? path.join(projectDir, shot.voicePath) : null;
 
+        const prevForBridge = i > 0 ? shots[i - 1] : null;
+        const refBridgePath = prevForBridge?.clipPath && fs.existsSync(path.join(projectDir, prevForBridge.clipPath))
+          ? path.join(projectDir, prevForBridge.clipPath)
+          : (prevForBridge?.imagePath && fs.existsSync(path.join(projectDir, prevForBridge.imagePath))
+            ? path.join(projectDir, prevForBridge.imagePath)
+            : null);
+
         try {
           const res = await animateShotWithWorker({
             serverUrl,
             motionMode: settings.motionMode || 'auto',
             motionQuality: settings.motionQuality || 'balanced',
             style: project.style || 'drama',
+            visualPreset: project.visualProfilePreset || settings.stylePreset || '',
+            prevEmotion: prevForBridge?.emotion || '',
+            sameSpeaker: Boolean(prevForBridge?.speakerName && shot?.speakerName && prevForBridge.speakerName === shot.speakerName),
             shot,
             imagePath: imgPath,
+            refFramePath: refBridgePath,
             voicePath,
             outputPath: rawPath,
             onProgress: ({ stage, elapsedSec }) => {
@@ -878,14 +959,25 @@ export function startAnimateSingleShot(projectId, shotId) {
       const rawPath = path.join(projectDir, rawName);
       const voicePath = shot.voicePath ? path.join(projectDir, shot.voicePath) : null;
 
+      const prevSingle = idx > 0 ? project.shots[idx - 1] : null;
+      const singleRefBridge = prevSingle?.clipPath && fs.existsSync(path.join(projectDir, prevSingle.clipPath))
+        ? path.join(projectDir, prevSingle.clipPath)
+        : (prevSingle?.imagePath && fs.existsSync(path.join(projectDir, prevSingle.imagePath))
+          ? path.join(projectDir, prevSingle.imagePath)
+          : null);
+
       try {
         const res = await animateShotWithWorker({
           serverUrl,
           motionMode: settings.motionMode || 'auto',
           motionQuality: settings.motionQuality || 'balanced',
           style: project.style || 'drama',
+          visualPreset: project.visualProfilePreset || settings.stylePreset || '',
+          prevEmotion: prevSingle?.emotion || '',
+          sameSpeaker: Boolean(prevSingle?.speakerName && shot?.speakerName && prevSingle.speakerName === shot.speakerName),
           shot,
           imagePath: imgPath,
+          refFramePath: singleRefBridge,
           voicePath,
           outputPath: rawPath,
           onProgress: ({ stage, elapsedSec }) => {

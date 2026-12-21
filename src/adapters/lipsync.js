@@ -32,6 +32,47 @@ async function loadCompressedImageForUpload(imagePath) {
   return { buf: origBuf, mime: origMime };
 }
 
+async function extractRefBridgeBase64(refPath) {
+  if (!refPath || !fs.existsSync(refPath)) return null;
+  const tmpJpg = `${refPath}.bridge_${Date.now()}.jpg`;
+  const isVideo = /\.(mp4|mov|mkv|webm)$/i.test(refPath);
+  const args = isVideo
+    ? ['-y', '-hide_banner', '-loglevel', 'error', '-sseof', '-0.18', '-i', refPath, '-frames:v', '1', '-vf', 'scale=160:-2', '-q:v', '5', tmpJpg]
+    : ['-y', '-hide_banner', '-loglevel', 'error', '-i', refPath, '-frames:v', '1', '-vf', 'scale=160:-2', '-q:v', '5', tmpJpg];
+  try {
+    await execFileAsync('ffmpeg', args, { timeout: 8000 });
+    if (fs.existsSync(tmpJpg)) {
+      const buf = fs.readFileSync(tmpJpg);
+      try { fs.unlinkSync(tmpJpg); } catch { /* ignore */ }
+      if (buf.length > 256 && buf.length < 150 * 1024) {
+        return buf.toString('base64');
+      }
+    }
+  } catch {
+    try { if (fs.existsSync(tmpJpg)) fs.unlinkSync(tmpJpg); } catch { /* ignore */ }
+  }
+  return null;
+}
+
+export async function analyzeFaceWithWorker(serverUrl, imagePath) {
+  const baseUrl = normalizeBaseUrl(serverUrl);
+  if (!baseUrl || !imagePath || !fs.existsSync(imagePath)) return null;
+  try {
+    const { buf } = await loadCompressedImageForUpload(imagePath);
+    const res = await fetch(`${baseUrl}/analyze-face`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(8000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ imageBase64: buf.toString('base64') })
+    });
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    return data?.ok ? data : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Adapter gọi Motion & Lip-Sync Worker (chạy trên Google Colab/Kaggle T4 free hoặc máy local).
  * Giao thức đơn giản (1 URL duy nhất cho cả I2V di chuyển hành động + Lip-Sync mở miệng nói):
@@ -67,6 +108,10 @@ export async function checkMotionServerHealth(url) {
 }
 
 export function pickShotMotionMode(shot, configuredMode = 'auto') {
+  const dlg = String(shot?.dialogueText || shot?.subtitleText || '').trim();
+  const isSilentShot = Boolean(shot?.isSilent) || !dlg || dlg === '...' || dlg === '…';
+  // Cảnh không thoại (thiết lập bối cảnh / phản ứng ánh mắt / NPC): luôn dùng thuần Wan2.1 I2V, không ép nhép miệng!
+  if (isSilentShot) return 'i2v';
   if (['lipsync', 'i2v', 'both'].includes(configuredMode)) return configuredMode;
   const cam = String(shot?.cameraType || '').toLowerCase();
   const prompt = String(shot?.visualPrompt || '').toLowerCase();
@@ -78,52 +123,148 @@ export function pickShotMotionMode(shot, configuredMode = 'auto') {
   return 'both';
 }
 
+// Biểu cảm động 2 nhịp (starts -> shifts) giúp Wan2.1 biến đổi nét mặt tự nhiên như diễn viên thật, tuyệt đối không đơ tượng!
 const EMOTION_ACTING = {
-  angry: 'frowning intensely with tense jaw and sharp gaze',
-  cold: 'calm icy gaze, slight confident chin raise, composed posture',
-  calm: 'natural composed expression, soft blinking, steady gaze',
-  shocked: 'eyes widening in disbelief, subtle step back, tense expression',
-  smug: 'arrogant smirk, slight eyebrow raise, condescending head tilt',
-  sad: 'eyes glistening with sorrow, lowered gaze, heavy breathing'
+  angry: 'starts with tight controlled stare, then brows sharply knit together, nostrils flare subtly as jaw tightens and gaze intensifies',
+  cold: 'holds a calm unblinking stare, blinks slowly once, then eyes narrow subtly as chin lifts slightly with icy composure',
+  calm: 'natural soft blink, subtle shift in eye focus as expression warms gently while speaking with relaxed shoulder breathing',
+  shocked: 'starts composed, then pupils dart and eyes widen abruptly in disbelief, lips part with a quick breath before brows furrow',
+  shock: 'starts composed, then pupils dart and eyes widen abruptly in disbelief, lips part with a quick breath before brows furrow',
+  smug: 'starts neutral, then one eyebrow slowly arches as one corner of the lips curves into a subtle knowing smirk with a sideways glance',
+  smirk: 'starts neutral, then one eyebrow slowly arches as one corner of the lips curves into a subtle knowing smirk with a sideways glance',
+  sad: 'starts holding back emotion, then lower eyelids soften and glisten as gaze drops briefly before looking back up with quiet sorrow',
+  cry: 'starts fighting back tears, then eyes glisten and lower lip trembles gently with a deep emotional breath',
+  fear: 'freezes half a beat, eyes dart nervously to the side, chest rises in a shallow anxious breath as shoulders tense',
+  whisper: 'leans subtly closer, eyes dart briefly then lock intensely onto listener as lips move softly with hushed urgency',
+  happy: 'gaze softens warmly, eyes crinkle naturally at the corners as a genuine relaxed smile blooms gradually across the face'
 };
 
-export function buildMotionPrompt(shot, effectiveMode, style = 'drama') {
+const VISUAL_MOTION_STYLES = {
+  anime: '2D anime cel animation, smooth sakuga motion, preserve crisp 2D linework and flat cel shading',
+  donghua: '3D donghua CG animation, fluid Unreal Engine 5 motion, preserve stylized 3D shading',
+  kdrama: '' // Wan2.1 tự nhiên nhất ở live-action khi không bị nhồi thêm chữ thừa
+};
+
+function inferAmbientWorldMotion(shot) {
+  const ctx = `${shot?.visualPrompt || ''} ${shot?.motionPrompt || ''} ${shot?.narrativeBeat || ''}`.toLowerCase();
+  if (/(?:rain|storm|umbrella|wet street|mưa)/i.test(ctx)) {
+    return 'falling rain streaks with wet reflections, gentle wind moving hair and coat, drifting street bokeh';
+  }
+  if (/(?:office|boardroom|conference|skyscraper|corporate|desk|văn phòng|công ty|phòng họp)/i.test(ctx)) {
+    return 'faint city traffic outside glass window, subtle blurred office staff in distance, floating sunlit dust motes, soft hair sway';
+  }
+  if (/(?:cafe|coffee|restaurant|banquet|party|hotel|lobby|bar|hall|tiệc|nhà hàng|quán)/i.test(ctx)) {
+    return 'blurred background guests moving naturally out of focus, warm lamp bokeh shimmer, gentle fabric sway';
+  }
+  if (/(?:shrine|palace|temple|sword|cultivat|sect|ancient|fantasy|cổ trang|tông môn|kiếm)/i.test(ctx)) {
+    return 'drifting incense mist and warm lantern shimmer, gentle breeze rippling robes and loose hair';
+  }
+  if (/(?:street|city|road|car|traffic|night|neon|alley|building|phố|đường|xe)/i.test(ctx)) {
+    return 'soft bokeh car headlights gliding in background, blurred passersby moving past, warm streetlamps, night breeze ruffling hair';
+  }
+  if (/(?:sun|sunlight|park|garden|tree|wind|rooftop|outdoor|sky|beach|nắng|gió|sân thượng|công viên)/i.test(ctx)) {
+    return 'warm golden sunbeams shifting through swaying leaves, gentle breeze ruffling hair and clothes';
+  }
+  return 'lived-in background depth with soft ambient light shift, floating dust motes, gentle hair and shoulder breathing';
+}
+
+const EMOTION_CAMERA_BREATH = {
+  angry: 'subtle organic handheld camera breath, slow tense dolly-in',
+  shocked: 'subtle reactive handheld breath, gentle lens push-in',
+  shock: 'subtle reactive handheld breath, gentle lens push-in',
+  fear: 'anxious subtle handheld breath, slight creeping depth shift',
+  cold: 'ultra-smooth slow dolly-in with 35mm depth parallax',
+  smug: 'smooth confident slow dolly-in with crisp rim light',
+  smirk: 'smooth confident slow dolly-in with crisp rim light',
+  whisper: 'intimate slow creeping dolly-in with soft foreground parallax',
+  sad: 'gentle melancholic slow push-in with organic camera breath',
+  cry: 'tender slow emotional push-in with organic handheld breath',
+  happy: 'fluid airy cinema camera glide with warm sunlit parallax',
+  calm: 'steady organic cinema camera breath with subtle 35mm parallax'
+};
+
+function inferEyelineCue(shot) {
+  const count = Array.isArray(shot?.characterIds) ? shot.characterIds.length : 1;
+  const pos = String(shot?.speakerPosition || 'auto').toLowerCase();
+  if (count >= 2 && pos === 'left') return 'speaker on left looking naturally toward right while listener reacts with blinking and micro eye shifts';
+  if (count >= 2 && pos === 'right') return 'speaker on right looking naturally toward left while listener reacts with blinking and micro eye shifts';
+  if (count >= 2) return 'speaking character talks naturally while listener reacts with alive eye shifts and subtle posture change';
+  return '';
+}
+
+const EMOTION_LABEL_EN = {
+  angry: 'tense anger',
+  cold: 'icy composure',
+  calm: 'quiet calm',
+  shocked: 'stunned shock',
+  shock: 'stunned shock',
+  smug: 'confident amusement',
+  smirk: 'confident amusement',
+  sad: 'heavy sorrow',
+  cry: 'tearful vulnerability',
+  fear: 'anxious tension',
+  whisper: 'hushed urgency',
+  happy: 'warm relief'
+};
+
+export function buildMotionPrompt(shot, effectiveMode, style = 'drama', visualPreset = '', continuity = {}) {
   let explicit = String(shot?.motionPrompt || '').trim();
   if (style !== 'action' && explicit) {
-    // Tránh từ khóa rung mạnh ở cảnh đối thoại/cận mặt khiến Wan2.1 làm méo mặt cuối clip
-    explicit = explicit.replace(/\b(subtle\s+)?dramatic\s+shake\b|\bcamera\s+shake\b|\bshaky\s+camera\b/gi, 'steady subtle cinematic framing');
+    explicit = explicit.replace(/\b(subtle\s+)?dramatic\s+shake\b|\bcamera\s+shake\b|\bshaky\s+camera\b/gi, 'steady organic camera breath');
   }
   const beat = String(shot?.actionBeat || '').trim();
-  const emo = EMOTION_ACTING[String(shot?.emotion || '').toLowerCase()] || EMOTION_ACTING.calm;
-  const camMove = {
-    zoom_in: 'smooth slow camera push-in',
-    zoom_out: 'smooth slow camera pull-back',
-    pan_left: 'gentle cinematic pan left',
-    pan_right: 'gentle cinematic pan right',
-    shake: style === 'action' ? 'dynamic tracking handheld camera with kinetic energy' : 'subtle tense steady cinematic framing'
-  }[shot?.motionEffect] || 'smooth cinematic camera motion';
+  const emoKey = String(shot?.emotion || '').toLowerCase();
+  const emoArc = EMOTION_ACTING[emoKey] || EMOTION_ACTING.calm;
+  const emoCam = EMOTION_CAMERA_BREATH[emoKey] || EMOTION_CAMERA_BREATH.calm;
+  const ambientWorld = inferAmbientWorldMotion(shot);
+  const eyeline = inferEyelineCue(shot);
+  const dlg = String(shot?.dialogueText || shot?.subtitleText || '').trim();
+  const isSilent = Boolean(shot?.isSilent) || !dlg || dlg === '...' || dlg === '…';
 
+  // Emotional Continuity: nối liền dư âm tâm lý từ cảnh trước sang đầu cảnh này (không bị reset mặt đơ ở mỗi cú cắt cảnh)
+  const prevEmoKey = String(continuity?.prevEmotion || '').toLowerCase();
+  const prevLabel = EMOTION_LABEL_EN[prevEmoKey];
+  let emoCue = emoArc;
+  if (prevLabel) {
+    if (prevEmoKey === emoKey && continuity?.sameSpeaker) {
+      emoCue = `carrying lingering ${prevLabel} without resetting expression, ${emoArc}`;
+    } else if (prevEmoKey !== emoKey) {
+      emoCue = `opening with lingering ${prevLabel} from previous beat, then ${emoArc}`;
+    }
+  }
+
+  // Tinh gọn ~75-100 từ vàng (tránh loãng UMT5 của Wan2.1) với đủ: Medium + Nối cảm xúc 2 nhịp + Hành động + Hậu cảnh + Máy quay
   const parts = [];
-  if (explicit) parts.push(explicit);
-  if (beat && !explicit.toLowerCase().includes(beat.slice(0, 15).toLowerCase())) parts.push(beat);
-  if (parts.length === 0) {
-    parts.push(
-      effectiveMode === 'i2v' || style === 'action'
-        ? 'dynamic full-body movement, fast decisive action, flowing hair and clothes, reactive background energy'
-        : 'character speaks expressively with clear natural lip movement, natural eye blinking, micro eyebrow motion, subtle breathing and hand gestures'
-    );
-  }
-  const speakerCount = Array.isArray(shot?.characterIds) && shot.characterIds.length > 0 ? shot.characterIds.length : 1;
-  if (speakerCount >= 2) {
-    parts.push('the speaking character talks expressively with clear lip movement and hand gestures while the other character reacts with natural eye movement and blinking');
-  }
-  if (style === 'action') {
-    parts.push('high-speed fluid anime/CG action physics, impactful kinetic motion, billowing fabric');
+  const mediumLock = VISUAL_MOTION_STYLES[String(visualPreset || '').toLowerCase()];
+  if (mediumLock) parts.push(mediumLock);
+
+  if (explicit) {
+    parts.push(explicit);
+  } else if (beat) {
+    parts.push(beat);
+  } else if (effectiveMode === 'i2v' && style === 'action') {
+    parts.push('fluid decisive full-body movement, realistic momentum, hair and clothing responding naturally');
+  } else if (isSilent) {
+    parts.push('silent cinematic acting, subtle organic head turn and chest breathing, soulful alive eyes with natural catchlights');
   } else {
-    parts.push('natural eye blinking, subtle micro-expressions, alive eyes, smooth breathing, stable facial proportions, controlled camera distance');
+    parts.push('organic human speech rhythm, relaxed natural lip movement, subtle head tilt and grounded gesture');
   }
-  parts.push(emo, camMove, 'consistent character face, fluid 30fps cinematic animation');
-  return parts.join(', ');
+
+  parts.push(emoCue);
+  if (eyeline) parts.push(eyeline);
+  parts.push(ambientWorld);
+
+  const camMove = {
+    zoom_in: emoCam,
+    zoom_out: 'smooth slow camera pull-back revealing living background depth',
+    pan_left: 'gentle cinematic pan left with organic handheld breath',
+    pan_right: 'gentle cinematic pan right with organic handheld breath',
+    shake: style === 'action' ? 'dynamic handheld tracking camera with realistic inertia' : emoCam
+  }[shot?.motionEffect] || emoCam;
+  parts.push(camMove);
+
+  parts.push('natural human skin micro-movement, authentic candid film footage');
+  return parts.filter(Boolean).join(', ');
 }
 
 export const MOTION_QUALITY_PRESETS = {
@@ -181,8 +322,12 @@ export async function animateShotWithWorker({
   motionMode = 'auto',
   motionQuality = 'balanced',
   style = 'drama',
+  visualPreset = '',
+  prevEmotion = '',
+  sameSpeaker = false,
   shot,
   imagePath,
+  refFramePath = null,
   voicePath = null,
   outputPath,
   onProgress = null
@@ -191,6 +336,7 @@ export async function animateShotWithWorker({
   if (!baseUrl) return null;
 
   const { buf: imgBuf, mime: imageMime } = await loadCompressedImageForUpload(imagePath);
+  const refFrameBase64 = refFramePath ? await extractRefBridgeBase64(refFramePath) : null;
   const hasAudio = Boolean(voicePath && fs.existsSync(voicePath));
   const audioBase64 = hasAudio ? fs.readFileSync(voicePath).toString('base64') : null;
   let effectiveMode = pickShotMotionMode(shot, motionMode);
@@ -201,17 +347,19 @@ export async function animateShotWithWorker({
   const payload = JSON.stringify({
     mode: effectiveMode,
     style,
+    visualPreset: String(visualPreset || ''),
     quality: preset.quality,
     steps: preset.steps,
     numFrames: preset.numFrames,
     guidance: typeof shot?.motionGuidance === 'number' ? shot.motionGuidance : null,
     speakerCount: Array.isArray(shot?.characterIds) && shot.characterIds.length > 0 ? shot.characterIds.length : 1,
     speakerPosition: inferSpeakerPosition(shot),
-    prompt: buildMotionPrompt(shot, effectiveMode, style),
+    prompt: buildMotionPrompt(shot, effectiveMode, style, visualPreset, { prevEmotion, sameSpeaker }),
     motionEffect: shot.motionEffect || 'zoom_in',
     durationSec,
     imageBase64: imgBuf.toString('base64'),
     imageMime,
+    refFrameBase64,
     audioBase64
   });
 

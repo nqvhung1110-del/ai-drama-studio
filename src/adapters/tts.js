@@ -33,9 +33,15 @@ const PITCH_SHAPING = {
 const EMOTION_MOD = {
   angry: { tempoMul: 1.07, rateMul: 1.02, edgeRateDelta: 8, edgePitchDelta: 4 },
   smug: { tempoMul: 1.04, rateMul: 1.00, edgeRateDelta: 4, edgePitchDelta: 0 },
+  smirk: { tempoMul: 1.03, rateMul: 1.00, edgeRateDelta: 3, edgePitchDelta: 0 },
   shocked: { tempoMul: 1.06, rateMul: 1.04, edgeRateDelta: 7, edgePitchDelta: 6 },
+  shock: { tempoMul: 1.06, rateMul: 1.04, edgeRateDelta: 7, edgePitchDelta: 6 },
   cold: { tempoMul: 0.94, rateMul: 0.97, edgeRateDelta: -6, edgePitchDelta: -4 },
   sad: { tempoMul: 0.92, rateMul: 0.98, edgeRateDelta: -8, edgePitchDelta: -3 },
+  cry: { tempoMul: 0.90, rateMul: 0.99, edgeRateDelta: -10, edgePitchDelta: -2 },
+  fear: { tempoMul: 1.05, rateMul: 1.03, edgeRateDelta: 6, edgePitchDelta: 5 },
+  whisper: { tempoMul: 0.92, rateMul: 0.96, edgeRateDelta: -8, edgePitchDelta: -6 },
+  happy: { tempoMul: 1.04, rateMul: 1.02, edgeRateDelta: 5, edgePitchDelta: 4 },
   calm: { tempoMul: 1.00, rateMul: 1.00, edgeRateDelta: 0, edgePitchDelta: 0 }
 };
 
@@ -187,12 +193,14 @@ async function shapeAndNormalizeVoice({ rawPath, outPath, voiceRole, emotion = '
   } else {
     baseFilter.push('aresample=48000');
   }
-  // Cắt khoảng lặng đầu/cuối để câu thoại bật ra ngay theo nhịp cắt cảnh TikTok/Reels
+  // Cắt sạch khoảng lặng đầu/cuối (-38dB) + đệm đúng 40ms mở khẩu hình để nhân vật bật thoại ngay từ 0.04s khớp Wav2Lip/MuseTalk
   baseFilter.push(
-    'silenceremove=start_periods=1:start_duration=0.03:start_threshold=-42dB:detection=peak',
+    'silenceremove=start_periods=1:start_duration=0.04:start_threshold=-38dB:detection=peak',
     'areverse',
-    'silenceremove=start_periods=1:start_duration=0.05:start_threshold=-42dB:detection=peak',
+    'silenceremove=start_periods=1:start_duration=0.05:start_threshold=-38dB:detection=peak',
     'areverse',
+    'adelay=40|40',
+    'apad=pad_dur=0.06',
     'aformat=channel_layouts=stereo',
     'loudnorm=I=-14:TP=-1.5:LRA=9'
   );

@@ -1,8 +1,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DATA_DIR } from '../store.js';
+import zlib from 'node:zlib';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { DATA_DIR, resolveVisualProfile } from '../store.js';
 import { enqueueRaw } from './bridge.js';
-import { animateShotWithWorker } from './lipsync.js';
+import { animateShotWithWorker, analyzeFaceWithWorker } from './lipsync.js';
+
+const execFileAsync = promisify(execFile);
 import {
   generateCharacterCard,
   generateShotImage,
@@ -47,12 +52,13 @@ function loadRefImages(projectDir, refPaths = []) {
   return out.slice(0, 2);
 }
 
-async function aiStudioGenerateImage({ prompt, outputPath, settings, refImages = [] }) {
+async function aiStudioGenerateImage({ prompt, outputPath, settings, visualProfile = null, refImages = [] }) {
   const hasRef = refImages.length > 0;
   const consistencyNote = hasRef
     ? ' Keep the EXACT same character face, hairstyle, age, and outfit from the attached reference portrait.'
     : '';
-  const full = `Generate a high quality vertical 9:16 image (not text).${consistencyNote} ${prompt}. Style: ${settings.imageStyle || ''}`;
+  const styleText = visualProfile?.stylePrompt || settings.imageStyle || '';
+  const full = `Generate a high quality vertical 9:16 image (not text).${consistencyNote} ${prompt}. Style: ${styleText}`;
 
   let lastErr = null;
   for (let attempt = 1; attempt <= 3; attempt++) {
@@ -83,8 +89,680 @@ async function aiStudioGenerateImage({ prompt, outputPath, settings, refImages =
   throw lastErr;
 }
 
+const forgeCapsCache = new Map();
+let forgeQueueTail = Promise.resolve();
+
+function enqueueForgeJob(fn) {
+  const next = forgeQueueTail.then(fn, fn);
+  forgeQueueTail = next.catch(() => {});
+  return next;
+}
+
+const _pngCrcTable = (() => {
+  const tbl = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    tbl[n] = c >>> 0;
+  }
+  return tbl;
+})();
+
+function pngChunk(type, data) {
+  const typeBuf = Buffer.from(type, 'ascii');
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(data.length, 0);
+  const crcInput = Buffer.concat([typeBuf, data]);
+  let c = 0xffffffff;
+  for (let i = 0; i < crcInput.length; i++) c = _pngCrcTable[(c ^ crcInput[i]) & 0xff] ^ (c >>> 8);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE((c ^ 0xffffffff) >>> 0, 0);
+  return Buffer.concat([lenBuf, typeBuf, data, crcBuf]);
+}
+
+const _splitMaskCache = new Map();
+function buildSplitMaskPngBase64(side = 'left', width = 64, height = 112) {
+  const key = `${side}_${width}x${height}`;
+  if (_splitMaskCache.has(key)) return _splitMaskCache.get(key);
+  // Tạo mask xám mượt (feathered) chia nửa trái/phải cho Dual IP-Adapter (vùng trắng = khóa mặt nhân vật đó)
+  const raw = Buffer.alloc(height * (1 + width));
+  const fadeStart = Math.floor(width * 0.44);
+  const fadeEnd = Math.ceil(width * 0.56);
+  const span = Math.max(1, fadeEnd - fadeStart);
+  for (let y = 0; y < height; y++) {
+    const rowOff = y * (1 + width);
+    raw[rowOff] = 0; // filter None
+    for (let x = 0; x < width; x++) {
+      let val;
+      if (x <= fadeStart) val = 255;
+      else if (x >= fadeEnd) val = 0;
+      else val = Math.round(255 * (1 - (x - fadeStart) / span));
+      if (side === 'right') val = 255 - val;
+      raw[rowOff + 1 + x] = val;
+    }
+  }
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // bit depth 8
+  ihdr[9] = 0; // grayscale
+  const png = Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk('IHDR', ihdr),
+    pngChunk('IDAT', zlib.deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0))
+  ]);
+  const b64 = png.toString('base64');
+  _splitMaskCache.set(key, b64);
+  return b64;
+}
+
+async function getForgeCapabilities(baseUrl, { force = false } = {}) {
+  const cached = forgeCapsCache.get(baseUrl);
+  if (cached && !force && Date.now() - cached.at < 5 * 60 * 1000) return cached.data;
+
+  const fetchJson = async (p, timeoutMs = 4000) => {
+    try {
+      const res = await fetch(`${baseUrl}${p}`, { signal: AbortSignal.timeout(timeoutMs) });
+      if (!res.ok) return null;
+      return await res.json();
+    } catch {
+      return null;
+    }
+  };
+
+  const [scripts, cnModels, cnModules, sdModels, options, upscalers] = await Promise.all([
+    fetchJson('/sdapi/v1/scripts'),
+    fetchJson('/controlnet/model_list'),
+    fetchJson('/controlnet/module_list'),
+    fetchJson('/sdapi/v1/sd-models'),
+    fetchJson('/sdapi/v1/options'),
+    fetchJson('/sdapi/v1/upscalers')
+  ]);
+
+  const txtScripts = (scripts?.txt2img || []).map((s) => String(s || '').toLowerCase());
+  const hasAdetailer = txtScripts.some((s) => s.includes('adetailer'));
+  const hasControlnet = txtScripts.some((s) => s.includes('controlnet'));
+
+  const modelList = Array.isArray(cnModels?.model_list) ? cnModels.model_list : [];
+  const ipFaceModel =
+    modelList.find((m) => /ip-adapter-plus-face.*sdxl/i.test(m)) ||
+    modelList.find((m) => /ip-adapter.*face/i.test(m)) ||
+    modelList.find((m) => /ip-adapter/i.test(m)) ||
+    null;
+
+  const moduleList = Array.isArray(cnModules?.module_list) ? cnModules.module_list : [];
+  const ipFaceModule =
+    moduleList.find((m) => /^ip-adapter_clip_sdxl_plus_vith$/i.test(m)) ||
+    moduleList.find((m) => /ip-adapter.*sdxl.*plus.*vith/i.test(m)) ||
+    moduleList.find((m) => /^ip-adapter-auto$/i.test(m)) ||
+    moduleList.find((m) => /ip-adapter.*clip.*vith/i.test(m)) ||
+    moduleList.find((m) => /ip-adapter/i.test(m)) ||
+    'ip-adapter-auto';
+
+  const checkpointRecords = Array.isArray(sdModels)
+    ? sdModels.map((m) => ({ name: m.model_name || '', title: m.title || m.model_name || '' })).filter((m) => m.title)
+    : [];
+  const checkpoints = checkpointRecords.map((m) => m.title);
+
+  const upscalerNames = Array.isArray(upscalers) ? upscalers.map((u) => u.name).filter(Boolean) : [];
+  const bestUpscaler =
+    upscalerNames.find((u) => /4x[-_ ]?ultrasharp/i.test(u)) ||
+    upscalerNames.find((u) => /r-esrgan\s*4x\+/i.test(u)) ||
+    upscalerNames.find((u) => /esrgan/i.test(u)) ||
+    upscalerNames.find((u) => /^latent\s*\(nearest-exact\)$/i.test(u)) ||
+    upscalerNames.find((u) => /^latent$/i.test(u)) ||
+    'Latent';
+
+  const data = {
+    hasAdetailer,
+    hasControlnet,
+    ipFaceModel,
+    ipFaceModule,
+    checkpoints,
+    checkpointRecords,
+    bestUpscaler,
+    currentCheckpoint: options?.sd_model_checkpoint || ''
+  };
+  forgeCapsCache.set(baseUrl, { at: Date.now(), data });
+  return data;
+}
+
+function resolveForgeCheckpoint(requested, caps) {
+  const want = String(requested || '').trim();
+  if (!want) return null;
+  const wantLow = want.toLowerCase().replace(/\.safetensors$/i, '');
+  const curLow = String(caps.currentCheckpoint || '').toLowerCase();
+  // Nếu model muốn dùng ĐÃ đang nằm trong VRAM rồi -> không gửi override_settings để tránh reload
+  if (curLow && (curLow === want.toLowerCase() || curLow.includes(wantLow))) {
+    return null;
+  }
+  const match = (caps.checkpointRecords || []).find((r) => {
+    const t = r.title.toLowerCase();
+    const n = r.name.toLowerCase();
+    return t === want.toLowerCase() || n === wantLow || t.includes(wantLow) || n.includes(wantLow);
+  });
+  return match ? match.title : want;
+}
+
+export async function checkForgeHealth(url) {
+  const baseUrl = (url || 'http://127.0.0.1:7862').replace(/\/+$/, '');
+  try {
+    const res = await fetch(`${baseUrl}/sdapi/v1/options`, { signal: AbortSignal.timeout(4000) });
+    if (!res.ok) return { reachable: false, status: res.status };
+    const caps = await getForgeCapabilities(baseUrl, { force: true });
+    return {
+      reachable: true,
+      status: res.status,
+      currentCheckpoint: caps.currentCheckpoint,
+      checkpoints: caps.checkpoints,
+      bestUpscaler: caps.bestUpscaler,
+      hasAdetailer: caps.hasAdetailer,
+      hasIpAdapterFace: Boolean(caps.hasControlnet && caps.ipFaceModel),
+      ipFaceModel: caps.ipFaceModel
+    };
+  } catch (err) {
+    return { reachable: false, error: err.message };
+  }
+}
+
+function isCloseupShot({ isPortrait = false, cameraType = '', speakerPosition = '', refCount = 0 }) {
+  if (isPortrait) return true;
+  if (/close|extreme|portrait|cận|chân dung/i.test(String(cameraType || ''))) return true;
+  if (speakerPosition === 'center' && refCount <= 1) return true;
+  return false;
+}
+
+function cleanPositivePromptForSdxl(rawText) {
+  // CLIP trong SDXL KHÔNG hiểu từ "no" -> ghi "no cartoon, no 3D render, no text" trong positive prompt sẽ làm ảnh bị lôi ngược vào!
+  return String(rawText || '')
+    .replace(/\b(?:no|without)\s+(?:3d\s*render|cartoon|pixar\s*style|pixar|chibi|text|watermark|logo|subtitles?|blur|extra\s+\w+|deformed\s+\w+)\b/gi, '')
+    .replace(/\bvertical\s*9\s*:\s*16\s*(?:film\s*frame|composition|aspect\s*ratio)?\b/gi, '')
+    .replace(/\s*,\s*,+/g, ', ')
+    .replace(/\s{2,}/g, ' ')
+    .replace(/^[\s,.;]+|[\s,.;]+$/g, '')
+    .trim();
+}
+
+function shouldUseShotContinuity({ prevShot = null, currShot = null, prevImagePath = null, isCloseup = false, settings = {} }) {
+  // Mặc định TẮT (chống bóng ma 3 đầu khi đổi số lượng nhân vật/góc máy); chỉ chạy khi người dùng chủ động bật
+  if (settings.forgeShotContinuity !== true) return { use: false };
+  if (!prevImagePath || !fs.existsSync(prevImagePath)) return { use: false };
+  if (isCloseup && settings.forgeHiresCloseup !== false) return { use: false };
+
+  // BẮT BUỘC cùng số lượng nhân vật giữa 2 cảnh -> tuyệt đối không tạo bóng ma thừa đầu!
+  const prevChars = Array.isArray(prevShot?.characterIds) ? prevShot.characterIds.length : 0;
+  const currChars = Array.isArray(currShot?.characterIds) ? currShot.characterIds.length : 0;
+  if (prevChars > 0 && currChars > 0 && prevChars !== currChars) return { use: false };
+
+  const currText = `${currShot?.visualPrompt || ''} ${currShot?.narrativeBeat || ''}`.toLowerCase();
+  const prevText = `${prevShot?.visualPrompt || ''} ${prevShot?.narrativeBeat || ''}`.toLowerCase();
+  if (/(?:flashback|meanwhile|next morning|hours later|years later|cut to another|different room|exterior|street|rooftop)/i.test(currText) &&
+      !/(?:exterior|street|rooftop)/i.test(prevText)) {
+    return { use: false };
+  }
+  return {
+    use: true,
+    denoisingStrength: 0.78
+  };
+}
+
+const EMOTION_FACE_AD = {
+  angry: 'furrowed brows, fierce intense glare, clenched jaw, angry expression',
+  cold: 'icy aloof gaze, composed stoic expression, sharp confident eyes',
+  calm: 'calm natural gaze, relaxed serene facial expression',
+  shocked: 'wide shocked eyes, parted lips, startled disbelief expression',
+  shock: 'wide shocked eyes, parted lips, startled disbelief expression',
+  smug: 'confident sly smirk, slightly raised eyebrow, arrogant eyes',
+  smirk: 'confident sly smirk, slightly raised eyebrow, composed gaze',
+  sad: 'sorrowful moist eyes, slightly downturned lips, melancholic expression',
+  cry: 'glistening tears in eyes, trembling lips, vulnerable emotional face',
+  fear: 'wide fearful eyes, tense brow, anxious pale expression',
+  whisper: 'focused intimate gaze, slightly parted lips, intense eyes',
+  happy: 'warm genuine smile, bright smiling eyes, soft joyful expression'
+};
+
+function inferForgeEnvironmentBoost(promptText = '', isPortrait = false) {
+  if (isPortrait) {
+    return 'clean softly blurred cinematic background bokeh, volumetric rim lighting, sharp shallow depth of field';
+  }
+  const t = String(promptText || '').toLowerCase();
+  if (/(?:rain|storm|umbrella|wet street|mưa)/i.test(t)) {
+    return 'detailed rainy city environment, glistening wet pavement reflecting warm amber streetlights and neon signs, falling rain streaks, blurred distant cars and passersby, deep atmospheric perspective';
+  }
+  if (/(?:office|boardroom|conference|skyscraper|corporate|desk|văn phòng|công ty|phòng họp)/i.test(t)) {
+    return 'detailed luxury glass-walled office interior, floor-to-ceiling windows overlooking city skyline and distant buildings, diagonal golden sunbeams with subtle dust motes, softly blurred background office staff and architectural lamps, deep cinematic depth';
+  }
+  if (/(?:cafe|coffee|restaurant|banquet|party|hotel|lobby|bar|hall|tiệc|nhà hàng|quán)/i.test(t)) {
+    return 'rich lived-in venue interior, warm glowing pendant lamps and chandeliers, detailed tables and glassware, softly blurred background guests and waiters, natural window light depth, cinematic bokeh';
+  }
+  if (/(?:shrine|palace|temple|sword|cultivat|sect|ancient|fantasy|cổ trang|tông môn|kiếm)/i.test(t)) {
+    return 'ornate ancient architectural courtyard with carved wooden pillars and curved roofs, warm glowing hanging lanterns, drifting incense mist, layered mountain and temple depth';
+  }
+  if (/(?:street|city|road|car|traffic|night|neon|alley|building|phố|đường|xe)/i.test(t)) {
+    return 'rich detailed urban street environment, multi-story buildings and glowing shopfronts, warm streetlamps, distant blurred passing cars with headlight bokeh, out-of-focus pedestrians in background, atmospheric depth';
+  }
+  if (/(?:sun|sunlight|park|garden|tree|wind|rooftop|outdoor|sky|beach|nắng|gió|sân thượng|công viên)/i.test(t)) {
+    return 'lush detailed outdoor environment, sunlit swaying trees with dappled golden light rays, distant city architecture and horizon depth, airy wind-swept cinematic atmosphere';
+  }
+  return 'rich lived-in cinematic architectural environment with foreground-midground-background depth, warm practical lamps, window light beams, atmospheric perspective, realistic background details and soft bokeh';
+}
+
+function buildForgePayload({
+  prompt,
+  settings,
+  caps,
+  visualProfile = null,
+  refImages = [],
+  outfitLock = '',
+  prevImageBase64 = null,
+  continuityDenoise = 0.78,
+  speakerPosition = 'auto',
+  cameraType = '',
+  emotion = '',
+  isPortrait = false,
+  baseSeed = null,
+  shotIndex = 0,
+  takeNumber = 1,
+  tier = 1
+}) {
+  const profile = visualProfile || resolveVisualProfile({ settings });
+  const useDmd2 = settings.forgeUseDmd2 !== false;
+  // DMD2 chuẩn: weight 0.85, 6 steps, CFG 1.2 (chạy 8 steps CFG 1.8 sẽ bị quá tay gây méo mặt/dị tật!)
+  const loraTag = useDmd2 ? ' <lora:dmd2_sdxl_4step_lora:0.85>' : '';
+
+  // Neo số lượng nhân vật ngay token đầu tiên để trị triệt để bệnh "3 đầu / nhân bản người" của SDXL!
+  const countAnchor = isPortrait || refImages.length <= 1
+    ? 'solo, 1person, single character, single head, correct human anatomy'
+    : '2people, two distinct characters standing side by side, clean framing, correct human anatomy';
+
+  const cleanOutfit = cleanPositivePromptForSdxl(outfitLock);
+  const outfitAnchor = cleanOutfit ? (/\bwearing\b/i.test(cleanOutfit) ? `, ${cleanOutfit}` : `, wearing ${cleanOutfit}`) : '';
+  const cleanBody = cleanPositivePromptForSdxl(prompt);
+  const cleanStyle = cleanPositivePromptForSdxl(profile.stylePrompt || settings.imageStyle || '');
+  const depthBoost = inferForgeEnvironmentBoost(cleanBody, isPortrait);
+  const qualityPart = profile.qualityTags || 'masterpiece, best quality, ultra detailed, sharp focus, cinematic lighting';
+  const fullPrompt = `${countAnchor}${outfitAnchor}, ${cleanBody}${cleanStyle ? `, ${cleanStyle}` : ''}, ${depthBoost}, ${qualityPart}${loraTag}`;
+  const negativePrompt =
+    profile.negativePrompt ||
+    'multiple heads, extra head, two heads, stacked bodies, split screen, collage, duplicate person, clone, fused bodies, extra limbs, extra arms, extra legs, mutated hands, polydactyly, 6 fingers, extra fingers, missing fingers, fused fingers, bad hands, long neck, asymmetrical eyes, cross-eyed, deformed face, uncanny valley, bad anatomy, lowres, worst quality, low quality, blurry, watermark, text, logo, signature, jpeg artifacts';
+
+  const useImg2Img = tier === 1 && Boolean(prevImageBase64);
+  const enableHires =
+    tier === 1 &&
+    !useImg2Img &&
+    settings.forgeHiresCloseup !== false &&
+    isCloseupShot({ isPortrait, cameraType, speakerPosition, refCount: refImages.length });
+
+  const alwayson_scripts = {};
+
+  if (tier <= 2 && settings.forgeEnableAdetailer !== false && caps.hasAdetailer) {
+    const adSteps = useDmd2 ? 6 : 14;
+    const adCfg = useDmd2 ? 1.2 : (profile.preset === 'anime' ? 5.5 : 4.8);
+    const emoFaceTag = EMOTION_FACE_AD[String(emotion || '').toLowerCase()] || '';
+    const baseFacePrompt = profile.preset === 'anime'
+      ? 'detailed anime face, symmetrical expressive eyes, clean linework, natural mouth'
+      : 'detailed realistic face, symmetrical clear eyes, natural skin texture, clean lips';
+    const adSlots = [
+      {
+        ad_model: 'face_yolov8n.pt',
+        ad_prompt: emoFaceTag ? `${baseFacePrompt}, ${emoFaceTag}` : baseFacePrompt,
+        ad_negative_prompt: 'blurry, asymmetrical eyes, cross-eyed, deformed face, double face, bad teeth, low quality',
+        ad_confidence: 0.3,
+        ad_dilate_erode: 4,
+        ad_mask_blur: 4,
+        ad_denoising_strength: 0.32,
+        ad_inpaint_only_masked: true,
+        ad_inpaint_only_masked_padding: 32,
+        ad_use_steps: true,
+        ad_steps: adSteps,
+        ad_use_cfg_scale: true,
+        ad_cfg_scale: adCfg
+      }
+    ];
+    // Slot 2: tự sửa bàn tay 6 ngón / ngón tay dính bằng hand_yolov8n.pt trên các cảnh toàn/trung!
+    if (tier === 1 && !isPortrait && settings.forgeEnableHandFix !== false) {
+      adSlots.push({
+        ad_model: 'hand_yolov8n.pt',
+        ad_prompt: 'anatomically correct human hands, five natural fingers, clean hand pose',
+        ad_negative_prompt: '6 fingers, extra fingers, missing fingers, fused fingers, mutated hands, deformed hands, extra hands, bad anatomy',
+        ad_confidence: 0.32,
+        ad_dilate_erode: 4,
+        ad_mask_blur: 4,
+        ad_denoising_strength: 0.32,
+        ad_inpaint_only_masked: true,
+        ad_inpaint_only_masked_padding: 32,
+        ad_use_steps: true,
+        ad_steps: adSteps,
+        ad_use_cfg_scale: true,
+        ad_cfg_scale: adCfg
+      });
+    }
+    alwayson_scripts.ADetailer = {
+      args: [true, false, ...adSlots]
+    };
+  }
+
+  if (tier <= 2 && settings.forgeEnableIpAdapter !== false && refImages.length > 0 && caps.hasControlnet && caps.ipFaceModel) {
+    const rawWeight = Number(settings.forgeIpAdapterWeight);
+    const weight = Number.isFinite(rawWeight) ? Math.min(0.95, Math.max(0.25, rawWeight)) : 0.65;
+    const useDual = tier === 1 && settings.forgeDualIpAdapter !== false && refImages.length >= 2;
+    const baseUnit = {
+      enabled: true,
+      module: caps.ipFaceModule || 'ip-adapter-auto',
+      model: caps.ipFaceModel,
+      resize_mode: 'Crop and Resize',
+      control_mode: 'Balanced',
+      hr_option: 'Low res only', // Giảm gần 1/2 VRAM đỉnh khi bật Hires.Fix trên RTX 3050 4GB!
+      pixel_perfect: true,
+      guidance_start: 0.0,
+      guidance_end: 0.85
+    };
+
+    if (useDual) {
+      // Cảnh đôi 2 nhân vật: chia vùng trái/phải mượt theo speakerPosition để khóa đúng cả 2 khuôn mặt!
+      const pos = String(speakerPosition || 'auto').toLowerCase();
+      const firstSide = pos === 'right' ? 'right' : 'left';
+      const secondSide = firstSide === 'left' ? 'right' : 'left';
+      const dualWeight = Number(Math.min(weight, 0.68).toFixed(2));
+      alwayson_scripts.controlnet = {
+        args: [
+          {
+            ...baseUnit,
+            image: refImages[0].dataBase64,
+            mask_image: buildSplitMaskPngBase64(firstSide),
+            weight: dualWeight
+          },
+          {
+            ...baseUnit,
+            image: refImages[1].dataBase64,
+            mask_image: buildSplitMaskPngBase64(secondSide),
+            weight: dualWeight
+          }
+        ]
+      };
+    } else {
+      alwayson_scripts.controlnet = {
+        args: [
+          {
+            ...baseUnit,
+            image: refImages[0].dataBase64,
+            weight
+          }
+        ]
+      };
+    }
+  }
+
+  // 768x1216 là bucket chuẩn SDXL (~9:14) trị triệt để lỗi "xếp chồng 2-3 đầu theo chiều dọc" của 768x1344!
+  const width = tier === 1 ? 768 : 704;
+  const height = tier === 1 ? 1216 : 1152;
+  const qualityCfg = profile.preset === 'anime' ? 6.0 : 5.0;
+  const payload = {
+    prompt: fullPrompt,
+    negative_prompt: negativePrompt,
+    width,
+    height,
+    steps: useDmd2 ? 6 : 22,
+    cfg_scale: useDmd2 ? 1.2 : qualityCfg,
+    sampler_name: useDmd2 ? 'LCM' : 'DPM++ 2M',
+    scheduler: useDmd2 ? 'Exponential' : 'Karras',
+    batch_size: 1,
+    n_iter: 1,
+    save_images: false,
+    send_images: true,
+    alwayson_scripts
+  };
+
+  if (useImg2Img) {
+    payload.init_images = [prevImageBase64];
+    payload.denoising_strength = continuityDenoise;
+    payload.resize_mode = 1; // Crop and Resize
+  }
+
+  if (settings.forgeSeedLock !== false && Number.isInteger(baseSeed) && baseSeed > 0) {
+    // Khóa gốc ánh sáng/bối cảnh toàn phim bằng baseSeed + subseed_strength nhẹ để mỗi góc quay vẫn biến hóa tự nhiên
+    payload.seed = baseSeed;
+    payload.subseed = baseSeed + (shotIndex + 1) * 97 + Math.max(0, (takeNumber || 1) - 1) * 997;
+    payload.subseed_strength = isPortrait ? 0.12 : 0.18;
+  }
+
+  if (enableHires) {
+    payload.enable_hr = true;
+    payload.hr_scale = 1.25; // 768x1216 -> 960x1520 nét căng với 4x-UltraSharp mà vẫn an toàn 4GB VRAM
+    payload.hr_upscaler = caps.bestUpscaler || 'Latent';
+    payload.hr_second_pass_steps = useDmd2 ? 4 : 10;
+    payload.denoising_strength = useDmd2 ? 0.30 : 0.38;
+    payload.hr_cfg = useDmd2 ? 1.2 : qualityCfg;
+  }
+
+  const desiredCheckpoint = (settings.forgeAutoStyleFromIdea !== false && profile.checkpoint)
+    ? profile.checkpoint
+    : (settings.forgeCheckpoint || profile.checkpoint);
+  const targetCkpt = resolveForgeCheckpoint(desiredCheckpoint, caps);
+  const overrideSettings = {};
+  if (targetCkpt) {
+    overrideSettings.sd_model_checkpoint = targetCkpt;
+  }
+  if (Number.isInteger(profile.clipSkip)) {
+    overrideSettings.CLIP_stop_at_last_layers = profile.clipSkip;
+  }
+  if (Object.keys(overrideSettings).length > 0) {
+    payload.override_settings = overrideSettings;
+    payload.override_settings_restore_afterwards = false;
+  }
+
+  return { endpoint: useImg2Img ? '/sdapi/v1/img2img' : '/sdapi/v1/txt2img', payload };
+}
+
+async function forgeGenerateImage(args) {
+  // Tuần tự hóa mọi request sang RTX 3050 4GB để 2 tác vụ không bao giờ đụng VRAM gây OOM
+  return enqueueForgeJob(async () => {
+    const {
+      prompt,
+      outputPath,
+      settings,
+      visualProfile = null,
+      refImages = [],
+      outfitLock = '',
+      prevImagePath = null,
+      prevShot = null,
+      currShot = null,
+      speakerPosition = 'auto',
+      cameraType = '',
+      emotion = '',
+      isPortrait = false,
+      baseSeed = null,
+      shotIndex = 0,
+      takeNumber = 1
+    } = args;
+    const baseUrl = (settings.forgeUrl || 'http://127.0.0.1:7862').replace(/\/+$/, '');
+
+    // Chờ nhẹ nếu Forge đang khởi động song song khi vừa mở 2 cửa sổ CMD
+    let caps = null;
+    for (let bootTry = 1; bootTry <= 3; bootTry++) {
+      try {
+        const ping = await fetch(`${baseUrl}/sdapi/v1/options`, { signal: AbortSignal.timeout(4000) });
+        if (ping.ok) {
+          caps = await getForgeCapabilities(baseUrl);
+          break;
+        }
+      } catch {
+        if (bootTry < 3) await sleep(3000);
+      }
+    }
+    if (!caps) {
+      throw new Error(`Không kết nối được SD WebUI Forge tại ${baseUrl}. Hãy chạy D:\\Forge\\Start-Forge-Drama.bat và chờ hiện "Running on local URL: http://127.0.0.1:7862"!`);
+    }
+
+    const isCloseup = isCloseupShot({ isPortrait, cameraType, speakerPosition, refCount: refImages.length });
+    const continuity = (!isPortrait && prevImagePath)
+      ? shouldUseShotContinuity({ prevShot, currShot, prevImagePath, isCloseup, settings })
+      : { use: false };
+    let prevImageBase64 = null;
+    if (continuity.use) {
+      try {
+        const buf = fs.readFileSync(prevImagePath);
+        if (buf.length > 1024 && buf.length <= 8 * 1024 * 1024) {
+          prevImageBase64 = buf.toString('base64');
+        }
+      } catch { /* ignore */ }
+    }
+
+    // 3 tầng hạ tải tự động chống OOM/lỗi extension: Tier 1 (Full VIP / Img2Img / Hires) -> Tier 2 (Safe 720p txt2img Single IP + ADetailer) -> Tier 3 (Clean 720p txt2img)
+    let lastErr = null;
+    for (let tier = 1; tier <= 3; tier++) {
+      const { endpoint, payload } = buildForgePayload({
+        prompt,
+        settings,
+        caps,
+        visualProfile,
+        refImages,
+        outfitLock,
+        prevImageBase64: tier === 1 ? prevImageBase64 : null,
+        continuityDenoise: continuity.denoisingStrength || 0.68,
+        speakerPosition,
+        cameraType,
+        emotion,
+        isPortrait,
+        baseSeed,
+        shotIndex,
+        takeNumber,
+        tier
+      });
+      try {
+        const res = await fetch(`${baseUrl}${endpoint}`, {
+          method: 'POST',
+          signal: AbortSignal.timeout(240000),
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(`Forge Local HTTP ${res.status}: ${data?.detail || data?.errors || 'Lỗi render'}`);
+        }
+        const b64 = data?.images?.[0];
+        if (!b64) {
+          throw new Error('Forge Local không trả về ảnh.');
+        }
+        fs.writeFileSync(outputPath, Buffer.from(normalizeBase64(b64), 'base64'));
+        if (payload.override_settings?.sd_model_checkpoint) {
+          caps.currentCheckpoint = payload.override_settings.sd_model_checkpoint;
+        }
+        return outputPath;
+      } catch (err) {
+        lastErr = err;
+        const msg = String(err.message || '');
+        if (/ECONNREFUSED|fetch failed/i.test(msg)) {
+          throw new Error(`Mất kết nối SD WebUI Forge tại ${baseUrl}. Hãy kiểm tra cửa sổ CMD Start-Forge-Drama.bat!`);
+        }
+        console.warn(`[media] Forge Tier ${tier}/3 (${endpoint}) lỗi (${msg}), tự động hạ tải an toàn...`);
+        if (tier < 3) await sleep(1200);
+      }
+    }
+    throw lastErr;
+  });
+}
+
+export async function renderForgeTestImage(overrideSettings = {}) {
+  const startedAt = Date.now();
+  const profile = resolveVisualProfile({
+    idea: overrideSettings.testIdea || '',
+    settings: overrideSettings
+  });
+  const baseUrl = (overrideSettings.forgeUrl || 'http://127.0.0.1:7862').replace(/\/+$/, '');
+  const caps = await getForgeCapabilities(baseUrl, { force: true });
+  const testPrompt = profile.preset === 'anime'
+    ? 'medium close-up of a sharp-eyed young swordsman holding a coffee cup by a rainy cafe window, expressive face, five natural fingers visible on cup, warm rim light'
+    : 'medium close-up of a charismatic Korean CEO woman in tailored black blazer holding a coffee cup by a rainy luxury office window, natural hands visible, dramatic soft cinema lighting';
+  const tmpFile = path.join(DATA_DIR, `_forge_test_${Date.now()}.png`);
+  try {
+    await forgeGenerateImage({
+      prompt: testPrompt,
+      outputPath: tmpFile,
+      settings: overrideSettings,
+      visualProfile: profile,
+      refImages: [],
+      cameraType: 'medium close-up',
+      emotion: 'cold',
+      isPortrait: false,
+      baseSeed: 20261221,
+      shotIndex: 0,
+      takeNumber: 1
+    });
+    const b64 = fs.readFileSync(tmpFile).toString('base64');
+    const useDmd2 = overrideSettings.forgeUseDmd2 !== false;
+    return {
+      ok: true,
+      imageDataUrl: `data:image/png;base64,${b64}`,
+      elapsedMs: Date.now() - startedAt,
+      profileLabel: profile.label,
+      steps: useDmd2 ? 6 : 22,
+      cfg: useDmd2 ? 1.2 : (profile.preset === 'anime' ? 6.0 : 5.0),
+      upscaler: caps.bestUpscaler || 'Latent',
+      hasHandFix: Boolean(caps.hasAdetailer && overrideSettings.forgeEnableHandFix !== false)
+    };
+  } finally {
+    try { if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile); } catch { /* ignore */ }
+  }
+}
+
+async function probeImageQuality(imgPath) {
+  try {
+    if (!fs.existsSync(imgPath)) return { ok: false, reason: 'missing_file' };
+    const size = fs.statSync(imgPath).size;
+    if (size < 12 * 1024) return { ok: false, reason: `file_too_small(${size}B)` };
+    const { stdout } = await execFileAsync(
+      'ffmpeg',
+      ['-hide_banner', '-loglevel', 'error', '-i', imgPath, '-vf', 'signalstats,metadata=print:file=-', '-frames:v', '1', '-f', 'null', '-'],
+      { timeout: 6000 }
+    );
+    const out = String(stdout || '');
+    const yAvg = Number((out.match(/YAVG=([\d.]+)/) || [])[1] ?? -1);
+    const yMin = Number((out.match(/YMIN=([\d.]+)/) || [])[1] ?? -1);
+    const yMax = Number((out.match(/YMAX=([\d.]+)/) || [])[1] ?? -1);
+    if (yAvg >= 0 && (yAvg < 12 || yAvg > 246)) {
+      return { ok: false, reason: `extreme_exposure(YAVG=${yAvg.toFixed(1)})` };
+    }
+    if (yMin >= 0 && yMax >= 0 && (yMax - yMin) < 30) {
+      return { ok: false, reason: `flat_image(range=${(yMax - yMin).toFixed(0)})` };
+    }
+    return { ok: true, yAvg };
+  } catch {
+    return { ok: true };
+  }
+}
+
+async function evaluateRenderedShotImage({ imgPath, settings, visualProfile, cameraType = '', expectedFaces = 1 }) {
+  if (settings.forgeAutoQualityCheck === false) return { ok: true };
+  const q = await probeImageQuality(imgPath);
+  if (!q.ok) return q;
+
+  // Nếu Colab Worker đang online & là phim người thật/3D (không phải anime 2D), kiểm tra nhanh số khuôn mặt trước khi tốn ~45s GPU!
+  const isAnime = String(visualProfile?.preset || '').toLowerCase() === 'anime';
+  const workerUrl = String(settings.motionServerUrl || '').trim();
+  if (!isAnime && workerUrl) {
+    const face = await analyzeFaceWithWorker(workerUrl, imgPath);
+    if (face) {
+      const isClose = /close|portrait|cận/i.test(String(cameraType || ''));
+      if (isClose && face.count === 0) {
+        return { ok: false, reason: 'closeup_missing_face(count=0)' };
+      }
+      if (expectedFaces <= 1 && face.count >= 3) {
+        return { ok: false, reason: `extra_heads_detected(expected=1,found=${face.count})` };
+      }
+      if (expectedFaces >= 2 && face.count >= expectedFaces + 2) {
+        return { ok: false, reason: `extra_heads_detected(expected=${expectedFaces},found=${face.count})` };
+      }
+    }
+  }
+  return { ok: true };
+}
+
 async function generateImage(args) {
-  return args.settings.imageProvider === 'aistudio' ? aiStudioGenerateImage(args) : falGenerateImage(args);
+  if (args.settings.imageProvider === 'forge') return forgeGenerateImage(args);
+  if (args.settings.imageProvider === 'aistudio') return aiStudioGenerateImage(args);
+  return falGenerateImage(args);
 }
 
 async function falGenerateImage({ prompt, outputPath, settings }) {
@@ -170,7 +848,7 @@ async function falGenerateVideo({ prompt, imagePath, durationSec, outputPath, se
   throw new Error('Hết thời gian chờ fal.ai render video (quá 5 phút).');
 }
 
-export async function generateCharacterPortrait({ character, projectDir, mode, settings }) {
+export async function generateCharacterPortrait({ character, characterIndex = 0, projectDir, mode, settings, visualProfile = null, baseSeed = null }) {
   const filename = `char_${character.id}.png`;
   const outputPath = path.join(projectDir, filename);
 
@@ -178,8 +856,19 @@ export async function generateCharacterPortrait({ character, projectDir, mode, s
     if (settings.imageProvider === 'fal' && !settings.falApiKey) {
       throw new Error('Chưa nhập fal.ai API key. Hãy nhập key hoặc đổi "Nguồn tạo ảnh" sang "AI Studio qua Tampermonkey" trong mục Cài đặt.');
     }
-    const prompt = `Portrait of ${character.appearance}, sharp face focus, vertical framing, no text`;
-    await generateImage({ prompt, outputPath, settings });
+    const outfitNote = character.outfit ? `, wearing ${character.outfit}` : '';
+    const prompt = `Portrait of ${character.appearance}${outfitNote}, sharp face focus, vertical framing, no text`;
+    await generateImage({
+      prompt,
+      outputPath,
+      settings,
+      visualProfile,
+      outfitLock: character.outfit || '',
+      isPortrait: true,
+      cameraType: 'close-up portrait',
+      baseSeed,
+      shotIndex: characterIndex
+    });
     return filename;
   }
 
@@ -189,6 +878,8 @@ export async function generateCharacterPortrait({ character, projectDir, mode, s
 
 export async function generateShotMedia({
   shot,
+  prevShot = null,
+  prevImagePath = null,
   shotIndex,
   totalShots,
   style = 'drama',
@@ -196,7 +887,9 @@ export async function generateShotMedia({
   projectDir,
   mode,
   settings,
+  visualProfile = null,
   referencePaths = [],
+  baseSeed = null,
   deferWorkerMotion = false
 }) {
   const takeTag = `t${shot.takeNumber || 1}`;
@@ -229,15 +922,69 @@ export async function generateShotMedia({
 
   if (mode === 'api') {
     const charLook = (shot.characterLooks || []).join('; ');
+    const outfitLock = (shot.characterOutfits || []).filter(Boolean).join('; ');
     const imgPrompt = charLook ? `${shot.visualPrompt}. Characters: ${charLook}` : shot.visualPrompt;
-    // Không gửi inline refImages qua AI Studio RPC vì Google trả HTTP 403 ("caller does not have permission")
-    // khi đính kèm ảnh base64 vào wire format này. Giữ đồng nhất bằng appearance anchor + stylePreset.
-    const refImages = [];
-    await generateImage({ prompt: imgPrompt, outputPath: imgPath, settings, refImages });
+    // AI Studio RPC trả HTTP 403 nếu đính kèm ảnh base64 inline.
+    // Riêng Forge Local hỗ trợ IP-Adapter Plus Face: nạp sẵn char_*.png để khóa 100% đúng 1 mặt nhân vật!
+    const refImages = settings.imageProvider === 'forge'
+      ? loadRefImages(projectDir, referencePaths)
+      : [];
+    const prevFull = prevImagePath ? path.join(projectDir, prevImagePath) : null;
+    await generateImage({
+      prompt: imgPrompt,
+      outputPath: imgPath,
+      settings,
+      visualProfile,
+      refImages,
+      outfitLock,
+      prevImagePath: prevFull,
+      prevShot,
+      currShot: shot,
+      speakerPosition: shot.speakerPosition || 'auto',
+      cameraType: shot.cameraType || '',
+      emotion: shot.emotion || '',
+      isPortrait: false,
+      baseSeed,
+      shotIndex,
+      takeNumber: shot.takeNumber || 1
+    });
+
+    // Auto Quality & Face-Check trước khi gửi sang Colab GPU: nếu ảnh lỗi exposure/sót mặt cận/thừa đầu -> tự vẽ lại 1 lần với seed mới!
+    if (settings.imageProvider === 'forge' && settings.forgeAutoQualityCheck !== false) {
+      const expectedFaces = Math.max(1, Array.isArray(shot.characterIds) ? shot.characterIds.length : refImages.length || 1);
+      const qc = await evaluateRenderedShotImage({
+        imgPath,
+        settings,
+        visualProfile,
+        cameraType: shot.cameraType || '',
+        expectedFaces
+      });
+      if (!qc.ok) {
+        console.warn(`[media] Auto Quality/Face-Check phát hiện lỗi ở cảnh ${shotIndex + 1} (${qc.reason}) -> tự động vẽ lại 1 lần với seed mới...`);
+        await generateImage({
+          prompt: imgPrompt,
+          outputPath: imgPath,
+          settings,
+          visualProfile,
+          refImages,
+          outfitLock,
+          prevImagePath: null, // Vẽ lại sạch bằng txt2img khi cảnh cũ bị lỗi
+          prevShot: null,
+          currShot: shot,
+          speakerPosition: shot.speakerPosition || 'auto',
+          cameraType: shot.cameraType || '',
+          emotion: shot.emotion || '',
+          isPortrait: false,
+          baseSeed: Number.isInteger(baseSeed) ? baseSeed + 7919 : null,
+          shotIndex,
+          takeNumber: (shot.takeNumber || 1) + 1
+        });
+      }
+    }
     let motionApplied = false;
     let motionModeUsed = null;
     let motionError = null;
-    if (settings.imageProvider === 'aistudio') {
+    if (settings.imageProvider !== 'fal') {
       const shouldCallWorker = Boolean(
         !deferWorkerMotion &&
         settings.motionServerUrl &&
@@ -250,13 +997,20 @@ export async function generateShotMedia({
       if (shouldCallWorker) {
         try {
           const voiceFullPath = shot.voicePath ? path.join(projectDir, shot.voicePath) : null;
+          const refFrameFull = prevShot?.clipPath && fs.existsSync(path.join(projectDir, prevShot.clipPath))
+            ? path.join(projectDir, prevShot.clipPath)
+            : (prevFull && fs.existsSync(prevFull) ? prevFull : null);
           const animRes = await animateShotWithWorker({
             serverUrl: settings.motionServerUrl,
             motionMode: settings.motionMode || 'auto',
             motionQuality: settings.motionQuality || 'balanced',
             style,
+            visualPreset: visualProfile?.preset || settings.stylePreset || '',
+            prevEmotion: prevShot?.emotion || '',
+            sameSpeaker: Boolean(prevShot?.speakerName && shot?.speakerName && prevShot.speakerName === shot.speakerName),
             shot,
             imagePath: imgPath,
+            refFramePath: refFrameFull,
             voicePath: voiceFullPath,
             outputPath: rawVideoPath
           });
@@ -267,9 +1021,11 @@ export async function generateShotMedia({
             durationSec: shot.durationSec,
             impactFlash: style === 'action' || shot.sfx === 'hit'
           });
+          try { if (fs.existsSync(rawVideoPath)) fs.unlinkSync(rawVideoPath); } catch { /* ignore */ }
           motionApplied = true;
           motionModeUsed = animRes?.modeUsed || 'both';
         } catch (err) {
+          try { if (fs.existsSync(rawVideoPath)) fs.unlinkSync(rawVideoPath); } catch { /* ignore */ }
           motionError = err.message || 'Lỗi không xác định từ Motion Worker.';
           console.warn(`[media] Motion/LipSync Worker lỗi ở cảnh ${shotIndex + 1}, chuyển sang Ken Burns:`, motionError);
         }

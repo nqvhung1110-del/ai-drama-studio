@@ -6,6 +6,7 @@ Chạy trên Google Colab (GPU A100 / L4). Tự cập nhật từ GitHub qua lip
 import gc
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -168,9 +169,11 @@ def get_i2v_pipe():
         if VRAM_GB >= 45:
             try:
                 from diffusers.hooks import apply_first_block_cache, FirstBlockCacheConfig
-                apply_first_block_cache(i2v_pipe.transformer, FirstBlockCacheConfig(threshold=0.08))
+                fbc_cfg = FirstBlockCacheConfig(threshold=0.09)
+                apply_first_block_cache(i2v_pipe.transformer, fbc_cfg)
+                _CACHE_STATE['fbc_config'] = fbc_cfg
                 ACTIVE_ACCELERATORS.append('first_block_cache')
-                print('⚡ Đã bật FirstBlockCache cho Wan2.1 (tăng tốc ~1.6x)!')
+                print('⚡ Đã bật FirstBlockCache tinh chỉnh động cho Wan2.1 (tăng tốc ~1.6-1.8x)!')
             except Exception:
                 try:
                     from diffusers.hooks import apply_pyramid_attention_broadcast, PyramidAttentionBroadcastConfig
@@ -264,6 +267,92 @@ def _resolve_i2v_params(duration_sec: float, quality: str = 'balanced', steps: O
     return nf, st
 
 
+def _apply_color_bridge(img: Image.Image, ref_b64: Optional[str], luma_strength: float = 0.32, chroma_strength: float = 0.22) -> Image.Image:
+    """Cân nhẹ độ sáng & tông màu ảnh đầu vào theo khung hình cuối cảnh trước (Lab color bridge) để Wan2.1 chuyển cảnh mượt tự nhiên."""
+    if not ref_b64:
+        return img
+    try:
+        ref_bytes = base64.b64decode(ref_b64)
+        arr_ref = np.frombuffer(ref_bytes, dtype=np.uint8)
+        ref_bgr = cv2.imdecode(arr_ref, cv2.IMREAD_COLOR)
+        if ref_bgr is None or ref_bgr.size == 0:
+            return img
+        ref_rgb = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2RGB)
+        src_rgb = np.array(img.convert('RGB'), dtype=np.uint8)
+
+        src_lab = cv2.cvtColor(src_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+        ref_lab = cv2.cvtColor(ref_rgb, cv2.COLOR_RGB2LAB).astype(np.float32)
+
+        out_lab = src_lab.copy()
+        for ch, strength in ((0, luma_strength), (1, chroma_strength), (2, chroma_strength)):
+            s_mean, s_std = float(src_lab[:, :, ch].mean()), float(src_lab[:, :, ch].std())
+            r_mean, r_std = float(ref_lab[:, :, ch].mean()), float(ref_lab[:, :, ch].std())
+            scale = 1.0 if s_std < 1.0 else min(1.35, max(0.72, r_std / s_std))
+            matched = (src_lab[:, :, ch] - s_mean) * scale + r_mean
+            blended = src_lab[:, :, ch] * (1.0 - strength) + matched * strength
+            out_lab[:, :, ch] = np.clip(blended, 0, 255)
+
+        out_rgb = cv2.cvtColor(out_lab.astype(np.uint8), cv2.COLOR_LAB2RGB)
+        return Image.fromarray(out_rgb)
+    except Exception:
+        return img
+
+
+def _tune_first_block_cache(visual_preset: str = '', style: str = 'drama'):
+    """Tinh chỉnh ngưỡng FirstBlockCache riêng cho từng thể loại: Anime giữ nét viền chặt (0.08), K-Drama/Action tăng tốc mạnh hơn (0.11-0.13)."""
+    fbc_cfg = _CACHE_STATE.get('fbc_config')
+    if fbc_cfg is None or not hasattr(fbc_cfg, 'threshold'):
+        return None
+    vp = str(visual_preset or '').lower()
+    st = str(style or 'drama').lower()
+    if vp == 'anime':
+        target = 0.08
+    elif st == 'action':
+        target = 0.13
+    else:
+        target = 0.11
+    try:
+        fbc_cfg.threshold = target
+        return target
+    except Exception:
+        return None
+
+
+def _frame_to_gray_small(frame):
+    """Chuyển 1 frame từ Wan2.1 (PIL Image hoặc numpy float/uint8) sang ảnh xám 160x280 để đo optical flow siêu nhanh."""
+    if isinstance(frame, Image.Image):
+        arr = np.asarray(frame.convert('RGB'), dtype=np.uint8)
+    else:
+        arr = np.asarray(frame)
+        if arr.dtype != np.uint8:
+            arr = np.clip(arr * (255.0 if arr.max() <= 1.5 else 1.0), 0, 255).astype(np.uint8)
+    if arr.ndim == 3 and arr.shape[2] >= 3:
+        gray = cv2.cvtColor(arr[:, :, :3], cv2.COLOR_RGB2GRAY)
+    else:
+        gray = arr
+    return cv2.resize(gray, (160, 280), interpolation=cv2.INTER_AREA)
+
+
+def _measure_motion_score(frames) -> float:
+    """Đo độ chuyển động trung bình (Farneback optical flow magnitude) trong ~0.15s để phát hiện clip bị đơ quá tĩnh."""
+    try:
+        n = len(frames)
+        if n < 6:
+            return 1.0
+        idxs = np.linspace(0, n - 1, num=min(9, n), dtype=int)
+        mags = []
+        prev = _frame_to_gray_small(frames[int(idxs[0])])
+        for idx in idxs[1:]:
+            curr = _frame_to_gray_small(frames[int(idx)])
+            flow = cv2.calcOpticalFlowFarneback(prev, curr, None, 0.5, 2, 11, 2, 5, 1.1, 0)
+            mag = float(np.mean(np.sqrt(flow[..., 0] ** 2 + flow[..., 1] ** 2)))
+            mags.append(mag)
+            prev = curr
+        return round(float(np.mean(mags)) if mags else 1.0, 3)
+    except Exception:
+        return 1.0
+
+
 def run_i2v(
     img_path: str,
     prompt: str,
@@ -275,9 +364,14 @@ def run_i2v(
     steps: Optional[int] = None,
     num_frames: Optional[int] = None,
     guidance_override: Optional[float] = None,
+    visual_preset: str = '',
+    ref_frame_b64: Optional[str] = None,
 ):
     pipe = get_i2v_pipe()
+    fbc_thr = _tune_first_block_cache(visual_preset=visual_preset, style=style)
     img = Image.open(img_path).convert('RGB')
+    if ref_frame_b64:
+        img = _apply_color_bridge(img, ref_frame_b64)
     # Giữ đúng độ phân giải gốc 480x832 mà Wan2.1-I2V-14B-480P được train (nhanh hơn +33% và chuyển động mạnh/chuẩn nhất)
     max_area = 480 * 832
     aspect = img.height / img.width
@@ -288,19 +382,25 @@ def run_i2v(
     fps = 16
     nf, st = _resolve_i2v_params(duration_sec, quality=quality, steps=steps, num_frames=num_frames)
     is_action = (style == 'action') or (mode == 'i2v')
-    # Wan2.1-I2V-14B + UniPC flow_shift=5.0 giữ khuôn mặt ổn định nhất ở CFG 4.2-4.8 (cho phép người dùng kéo riêng từng cảnh 3.0-6.0)
+    # Wan2.1-I2V-14B + UniPC flow_shift=5.0: CFG 4.0 cho drama giúp da mặt & cơ mặt chuyển động tự nhiên như phim thật (không cứng kiểu AI)
     if guidance_override is not None and 3.0 <= float(guidance_override) <= 6.0:
         guidance = round(float(guidance_override), 2)
     else:
-        guidance = 4.8 if is_action else 4.2
+        guidance = 4.6 if is_action else 4.0
     neg = (
-        'static image, frozen, still frame, stiff mannequin, dead eyes, blurry face, distorted face, '
-        'melting face, distorted mouth, grotesque expression, sudden lunge toward camera, motion blur distortion, '
-        'warped eyes, deformed hands, morphing hands, extra fingers, distorted fingers, appearing objects, extra limbs, '
+        'static image, frozen, still frame, stiff mannequin, robotic movement, stiff facial muscles, '
+        'unchanging expression, frozen stare, plastic skin, doll face, uncanny AI sheen, over-smoothed skin, '
+        'repetitive looping motion, dead eyes, blurry face, distorted face, melting face, distorted mouth, '
+        'grotesque expression, sudden lunge toward camera, motion blur distortion, warped eyes, '
+        'deformed hands, morphing hands, extra fingers, distorted fingers, appearing objects, extra limbs, '
         'low quality, flickering, watermark, text, subtitles'
     )
+    if str(visual_preset or '').lower() == 'anime':
+        neg += ', 3d render, photorealistic, realistic photo, live action, real skin pores'
     t_i2v = time.time()
-    print(f'   [Wan2.1] {width}x{height} · {nf} frames · {st} steps · quality={quality} · cfg={guidance}')
+    bridge_tag = ' · color-bridge' if ref_frame_b64 else ''
+    fbc_tag = f' · fbc={fbc_thr}' if fbc_thr is not None else ''
+    print(f'   [Wan2.1] {width}x{height} · {nf} frames · {st} steps · quality={quality} · cfg={guidance}{fbc_tag}{bridge_tag}')
     raw_16fps = out_mp4.rsplit('.', 1)[0] + '_16fps.mp4'
     with torch.inference_mode():
         frames = pipe(
@@ -313,8 +413,32 @@ def run_i2v(
             num_inference_steps=st,
             guidance_scale=guidance,
         ).frames[0]
+        motion_score = _measure_motion_score(frames)
+        # Motion Score Guard: nếu clip quá đơ (flow < 0.42), tự render lại 1 nhịp với seed mới + CFG +0.4 rồi lấy bản sống động hơn!
+        if motion_score < 0.42:
+            retry_cfg = round(min(5.4, guidance + 0.4), 2)
+            retry_seed = random.randint(1000, 2_000_000_000)
+            gen = torch.Generator(device='cuda' if torch.cuda.is_available() else 'cpu').manual_seed(retry_seed)
+            boosted_prompt = f'expressive natural human movement, clear head and facial dynamics, {prompt}'
+            print(f'   ⚠️ [Motion Score] Clip hơi tĩnh ({motion_score:.2f} < 0.42) -> tự render lại với seed={retry_seed}, cfg={retry_cfg}...')
+            frames_retry = pipe(
+                image=img,
+                prompt=boosted_prompt,
+                negative_prompt=neg,
+                width=width,
+                height=height,
+                num_frames=nf,
+                num_inference_steps=st,
+                guidance_scale=retry_cfg,
+                generator=gen,
+            ).frames[0]
+            retry_score = _measure_motion_score(frames_retry)
+            print(f'   ✅ [Motion Score] Lần 1={motion_score:.2f} vs Lần 2={retry_score:.2f} -> chọn bản mượt nhất!')
+            if retry_score >= motion_score:
+                frames = frames_retry
+                motion_score = retry_score
     export_to_video(frames, raw_16fps, fps=fps)
-    print(f'   [Wan2.1] Xong I2V trong {time.time() - t_i2v:.1f}s -> nội suy 30fps ({style})...')
+    print(f'   [Wan2.1] Xong I2V (motion={motion_score:.2f}) trong {time.time() - t_i2v:.1f}s -> nội suy 30fps ({style})...')
     try:
         _interpolate_to_30fps(raw_16fps, out_mp4, style=style)
         os.remove(raw_16fps)
@@ -730,6 +854,110 @@ def run_musetalk(sync_face: str, wav_path: str, out_mp4: str):
         print(f'   [MuseTalk {"v1.5" if use_v15 else "v1.0"} · {mode_tag}] Nhép miệng sắc nét xong trong {time.time() - t_mt:.1f}s!')
 
 
+def _blend_lower_face_only(orig_mp4: str, lip_mp4: str, out_mp4: str) -> bool:
+    """Face-Upper Preserve: chỉ ghép mượt nửa dưới mặt (miệng + cằm) từ Wav2Lip lên video Wan2.1 gốc để giữ 100% đôi mắt có hồn, mày & ánh sáng da mặt!"""
+    if not orig_mp4 or not orig_mp4.lower().endswith('.mp4') or not os.path.exists(orig_mp4):
+        return False
+    cap_o = cv2.VideoCapture(orig_mp4)
+    cap_l = cv2.VideoCapture(lip_mp4)
+    tmp_vid = out_mp4.rsplit('.', 1)[0] + '_upperpreserve.mp4'
+    writer = None
+    try:
+        if not cap_o.isOpened() or not cap_l.isOpened():
+            return False
+        fps = cap_l.get(cv2.CAP_PROP_FPS) or 25.0
+        w = int(cap_o.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap_o.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if w < 64 or h < 64:
+            return False
+        cascade_path = os.path.join(cv2.data.haarcascades, 'haarcascade_frontalface_default.xml')
+        detector = cv2.CascadeClassifier(cascade_path)
+        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+        writer = cv2.VideoWriter(tmp_vid, fourcc, fps, (w, h))
+        if not writer.isOpened():
+            return False
+
+        smooth_box = None
+        detected_any = False
+        frame_idx = 0
+        while True:
+            ok_o, f_o = cap_o.read()
+            ok_l, f_l = cap_l.read()
+            if not ok_o or not ok_l:
+                break
+            if f_l.shape[0] != h or f_l.shape[1] != w:
+                f_l = cv2.resize(f_l, (w, h), interpolation=cv2.INTER_LINEAR)
+
+            # Cập nhật tọa độ mặt mỗi 4 frame kèm làm mượt EMA để bám theo chuyển động đầu mà không rung mask
+            if smooth_box is None or frame_idx % 4 == 0:
+                gray = cv2.cvtColor(f_o, cv2.COLOR_BGR2GRAY)
+                faces = detector.detectMultiScale(gray, scaleFactor=1.12, minNeighbors=4, minSize=(int(w * 0.10), int(w * 0.10)))
+                if len(faces) > 0:
+                    best = max(faces, key=lambda b: int(b[2]) * int(b[3]))
+                    bx, by, bw, bh = float(best[0]), float(best[1]), float(best[2]), float(best[3])
+                    if smooth_box is None:
+                        smooth_box = [bx, by, bw, bh]
+                    else:
+                        a = 0.35
+                        smooth_box = [
+                            smooth_box[0] * (1 - a) + bx * a,
+                            smooth_box[1] * (1 - a) + by * a,
+                            smooth_box[2] * (1 - a) + bw * a,
+                            smooth_box[3] * (1 - a) + bh * a,
+                        ]
+                    detected_any = True
+
+            if smooth_box is None and frame_idx >= 8:
+                # Không tìm thấy khuôn mặt rõ (vd góc nghiêng/anime) -> fallback sạch về Wav2Lip gốc
+                return False
+
+            if smooth_box is not None:
+                fx, fy, fw, fh = smooth_box
+                mask = np.zeros((h, w), dtype=np.float32)
+                cx = int(round(fx + fw * 0.50))
+                cy = int(round(fy + fh * 0.78))
+                ax = max(12, int(round(fw * 0.40)))
+                ay = max(12, int(round(fh * 0.34)))
+                cv2.ellipse(mask, (cx, cy), (ax, ay), 0, 0, 360, 1.0, -1)
+                # Khóa ranh giới trên dưới sống mũi: TUYỆT ĐỐI không chạm vào vùng mắt & chân mày của Wan2.1!
+                eye_cut = max(0, min(h, int(round(fy + fh * 0.48))))
+                mask[:eye_cut, :] = 0.0
+                k = max(11, (int(round(fw * 0.14)) // 2) * 2 + 1)
+                mask = cv2.GaussianBlur(mask, (k, k), 0)
+                alpha = mask[:, :, None]
+                # Làm sắc nhẹ vùng môi/cằm của Wav2Lip trước khi hòa trộn
+                lip_sharp = cv2.addWeighted(f_l, 1.16, cv2.GaussianBlur(f_l, (0, 0), 1.2), -0.16, 0)
+                blended = np.clip(f_o.astype(np.float32) * (1.0 - alpha) + lip_sharp.astype(np.float32) * alpha, 0, 255).astype(np.uint8)
+                writer.write(blended)
+            else:
+                writer.write(f_l)
+            frame_idx += 1
+
+        writer.release()
+        writer = None
+        if not detected_any or frame_idx < 4:
+            return False
+        subprocess.run(
+            ['ffmpeg', '-y', '-i', tmp_vid, '-i', lip_mp4, '-map', '0:v:0', '-map', '1:a:0?',
+             '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '18', '-pix_fmt', 'yuv420p',
+             '-c:a', 'copy', '-shortest', out_mp4],
+            capture_output=True, check=True, timeout=60
+        )
+        return os.path.exists(out_mp4) and os.path.getsize(out_mp4) > 1024
+    except Exception:
+        return False
+    finally:
+        cap_o.release()
+        cap_l.release()
+        if writer is not None:
+            writer.release()
+        try:
+            if os.path.exists(tmp_vid):
+                os.remove(tmp_vid)
+        except Exception:
+            pass
+
+
 def run_wav2lip(sync_face: str, wav_path: str, out_mp4: str):
     os.makedirs('/content/temp', exist_ok=True)
     os.makedirs('/content/Wav2Lip/temp', exist_ok=True)
@@ -753,7 +981,15 @@ def run_wav2lip(sync_face: str, wav_path: str, out_mp4: str):
     r = subprocess.run(cmd, cwd='/content/Wav2Lip', capture_output=True, text=True, timeout=240)
     if r.returncode != 0 or not os.path.exists(raw_lip):
         raise RuntimeError(f'Wav2Lip lỗi: {(r.stderr or r.stdout)[-350:]}')
-    # Làm sắc nhẹ vùng miệng/cằm sau Wav2Lip để giảm hiện tượng mờ cằm
+    # Ưu tiên Face-Upper Preserve (giữ 100% mắt/mày/ánh sáng gốc Wan2.1, chỉ ghép mượt nửa dưới miệng+cằm)
+    if _blend_lower_face_only(sync_face, raw_lip, out_mp4):
+        print('   [Wav2Lip · Face-Upper Preserve] Giữ nguyên 100% đôi mắt & chân mày sắc nét của Wan2.1!')
+        try:
+            os.remove(raw_lip)
+        except Exception:
+            pass
+        return
+    # Fallback: làm sắc nhẹ toàn khung Wav2Lip
     try:
         subprocess.run(
             ['ffmpeg', '-y', '-i', raw_lip, '-vf', 'unsharp=5:5:0.55:3:3:0.25',
@@ -807,9 +1043,14 @@ class TtsReq(BaseModel):
     pitch: str = '+0Hz'
 
 
+class FaceCheckReq(BaseModel):
+    imageBase64: str
+
+
 class AnimateReq(BaseModel):
     mode: str = 'both'
     style: str = 'drama'
+    visualPreset: str = ''
     quality: str = 'balanced'
     steps: Optional[int] = None
     numFrames: Optional[int] = None
@@ -821,7 +1062,24 @@ class AnimateReq(BaseModel):
     durationSec: float = 5.0
     imageBase64: str
     imageMime: str = 'image/png'
+    refFrameBase64: Optional[str] = None
     audioBase64: Optional[str] = None
+
+
+@app.post('/analyze-face')
+def analyze_face_endpoint(req: FaceCheckReq):
+    try:
+        with tempfile.NamedTemporaryFile(suffix='.jpg', delete=False) as tf:
+            tf.write(base64.b64decode(req.imageBase64))
+            tmp_img = tf.name
+        try:
+            info = _analyze_faces(tmp_img)
+            return {'ok': True, **info}
+        finally:
+            if os.path.exists(tmp_img):
+                os.remove(tmp_img)
+    except Exception as e:
+        return {'ok': False, 'count': 0, 'max_ratio': 0.0, 'error': str(e)}
 
 
 @app.get('/health')
@@ -835,7 +1093,7 @@ def health():
         'lipsyncEngine': lip_engine,
         'accelerators': ACTIVE_ACCELERATORS,
         'presets': list(QUALITY_PRESETS.keys()),
-        'capabilities': ['i2v', lip_engine, 'both', 'edge-neural-tts', 'async-jobs', 'targeted-lipsync']
+        'capabilities': ['i2v', lip_engine, 'both', 'edge-neural-tts', 'async-jobs', 'targeted-lipsync', 'color-bridge', 'face-check', 'face-upper-preserve', 'motion-score-guard']
     }
 
 
@@ -855,7 +1113,8 @@ async def tts_endpoint(req: TtsReq):
 
 
 def _render_animate_to_file(req: AnimateReq, tmp: str, on_stage=None) -> str:
-    img_path = os.path.join(tmp, 'in.png')
+    img_ext = '.jpg' if 'jpeg' in str(req.imageMime or '').lower() or 'jpg' in str(req.imageMime or '').lower() else '.png'
+    img_path = os.path.join(tmp, f'in{img_ext}')
     with open(img_path, 'wb') as f:
         f.write(base64.b64decode(req.imageBase64))
     audio_path = None
@@ -876,7 +1135,9 @@ def _render_animate_to_file(req: AnimateReq, tmp: str, on_stage=None) -> str:
             img_path, req.prompt, req.durationSec, i2v_mp4,
             mode=mode, style=req.style, quality=req.quality,
             steps=req.steps, num_frames=req.numFrames,
-            guidance_override=req.guidance
+            guidance_override=req.guidance,
+            visual_preset=req.visualPreset,
+            ref_frame_b64=req.refFrameBase64
         )
         final_mp4 = i2v_mp4
     elif mode == 'lipsync':
@@ -889,7 +1150,9 @@ def _render_animate_to_file(req: AnimateReq, tmp: str, on_stage=None) -> str:
             img_path, req.prompt, req.durationSec, i2v_mp4,
             mode=mode, style=req.style, quality=req.quality,
             steps=req.steps, num_frames=req.numFrames,
-            guidance_override=req.guidance
+            guidance_override=req.guidance,
+            visual_preset=req.visualPreset,
+            ref_frame_b64=req.refFrameBase64
         )
         if audio_path:
             face_info = _analyze_faces(img_path)

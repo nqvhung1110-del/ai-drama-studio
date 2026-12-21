@@ -143,7 +143,7 @@ function renderProjectList() {
           <div class="project-item-main">
             <div class="project-item-title">${escapeHtml(p.title)}</div>
             <div class="project-item-meta">
-              <span>${p.actualDuration || p.duration}s</span>
+              <span>${p.actualDuration ? `${p.actualDuration}s` : (p.duration === 0 ? 'Tự do' : `${p.duration}s`)}</span>
               <span>${escapeHtml(st)}</span>
             </div>
           </div>
@@ -215,7 +215,8 @@ function renderActiveProject() {
 
   $('#pipelineCard').classList.remove('hidden');
   $('#projTitle').textContent = p.title || 'Phim ngắn AI';
-  $('#projLogline').textContent = p.logline || p.idea || '';
+  const styleTag = p.visualProfileLabel ? ` [🎨 ${p.visualProfileLabel}]` : '';
+  $('#projLogline').textContent = `${p.logline || p.idea || ''}${styleTag}`;
 
   if (p.status === 'error' && p.error) {
     errEl.textContent = `⚠️ ${p.error}`;
@@ -290,7 +291,7 @@ function renderActiveProject() {
     $('#shotsCard').classList.remove('hidden');
     const shotsSig = JSON.stringify([
       Boolean(p.isRunning),
-      shots.map((s) => [s.id, s.imageUrl || '', s.clipUrl || '', s.voiceUrl || '', s.durationSec, s.takeNumber, s.cameraType, s.motionEffect, s.subtitleText, s.narrativeBeat || '', s.speakerPosition || '', s.emotion || '', s.status, Boolean(s.motionApplied), s.motionError || ''])
+      shots.map((s) => [s.id, s.imageUrl || '', s.clipUrl || '', s.voiceUrl || '', s.durationSec, s.takeNumber, s.cameraType, s.motionEffect, s.subtitleText, s.narrativeBeat || '', s.visualNoteVi || '', s.motionNoteVi || '', s.speakerPosition || '', s.emotion || '', s.motionGuidance ?? 'auto', s.status, Boolean(s.motionApplied), s.motionError || ''])
     ]);
     if (shotsSig !== state.lastShotsSig) {
       state.lastShotsSig = shotsSig;
@@ -300,24 +301,45 @@ function renderActiveProject() {
           const posTag = s.speakerPosition && s.speakerPosition !== 'auto' ? ` · 🎯 ${s.speakerPosition}` : '';
           const beatHtml = s.narrativeBeat ? `<div class="muted small" style="font-size:11px;margin:2px 0 4px;line-height:1.3;">${escapeHtml(s.narrativeBeat)}</div>` : '';
           const playOverlay = s.clipUrl
-            ? `<button type="button" class="btn-play-clip" data-clip="${escapeHtml(s.clipUrl)}" title="Bấm để xem trực tiếp clip động cảnh này" style="position:absolute;right:8px;bottom:8px;padding:4px 8px;border-radius:999px;border:1px solid rgba(255,255,255,.35);background:rgba(15,23,42,.82);color:#fff;font-size:11px;font-weight:700;cursor:pointer;">▶ Xem clip</button>`
+            ? `<button type="button" class="btn-play-clip" data-clip="${escapeHtml(s.clipUrl)}" title="Bấm để so sánh nhanh Ảnh gốc ⇄ Video động" style="position:absolute;right:8px;bottom:8px;padding:4px 9px;border-radius:999px;border:1px solid rgba(255,255,255,.38);background:rgba(15,23,42,.86);color:#fff;font-size:11px;font-weight:700;cursor:pointer;">🎬 So sánh Video</button>`
             : '';
           const voiceBtn = s.voiceUrl
             ? `<button type="button" class="btn btn-secondary btn-sm btn-play-voice" data-voice="${escapeHtml(s.voiceUrl)}" title="Nghe thử giọng cảnh này">🔊 Giọng</button>`
             : '';
+          const dlClipBtn = s.clipUrl
+            ? `<a class="btn btn-secondary btn-sm" href="${escapeHtml(s.clipUrl)}" download="canh_${idx + 1}.mp4" title="Tải riêng clip MP4 cảnh này để bạn tự ghép ngoài">⬇ Clip</a>`
+            : '';
+          const subDisplay = s.subtitleText
+            ? escapeHtml(s.subtitleText)
+            : '<span class="muted" style="font-style:italic;">(Cảnh diễn xuất / bối cảnh không thoại · thuần I2V)</span>';
+          const hasCustomCfg = typeof s.motionGuidance === 'number';
+          const cfgVal = hasCustomCfg ? s.motionGuidance : 4.2;
+          const cfgLabel = hasCustomCfg ? String(cfgVal) : 'Auto';
           return `
           <div class="shot-card">
             <div class="shot-thumb-wrap" style="position:relative;">
               ${s.imageUrl ? `<img src="${escapeHtml(s.imageUrl)}" alt="Cảnh ${idx + 1}" />` : ''}
               <span class="shot-badge">Cảnh ${idx + 1} · ${s.durationSec}s${s.takeNumber > 1 ? ` · T${s.takeNumber}` : ''}</span>
+              <div style="position:absolute;right:6px;top:6px;display:flex;gap:3px;">
+                <button type="button" class="btn-move-shot" data-id="${escapeHtml(s.id)}" data-dir="up" ${disabled || idx === 0 ? 'disabled' : ''} title="Chuyển cảnh lên trước" style="padding:2px 5px;border-radius:6px;border:1px solid rgba(255,255,255,.25);background:rgba(15,23,42,.78);color:#e2e8f0;font-size:10px;cursor:pointer;">⬆</button>
+                <button type="button" class="btn-move-shot" data-id="${escapeHtml(s.id)}" data-dir="down" ${disabled || idx === shots.length - 1 ? 'disabled' : ''} title="Chuyển cảnh xuống sau" style="padding:2px 5px;border-radius:6px;border:1px solid rgba(255,255,255,.25);background:rgba(15,23,42,.78);color:#e2e8f0;font-size:10px;cursor:pointer;">⬇</button>
+                <button type="button" class="btn-insert-shot" data-id="${escapeHtml(s.id)}" ${disabled} title="Chèn thêm 1 cảnh ngay sau cảnh này" style="padding:2px 5px;border-radius:6px;border:1px solid rgba(56,189,248,.45);background:rgba(15,23,42,.78);color:#38bdf8;font-size:10px;cursor:pointer;">➕</button>
+                <button type="button" class="btn-del-shot" data-id="${escapeHtml(s.id)}" ${disabled || shots.length <= 1 ? 'disabled' : ''} title="Xóa cảnh này" style="padding:2px 5px;border-radius:6px;border:1px solid rgba(248,113,113,.45);background:rgba(15,23,42,.78);color:#f87171;font-size:10px;cursor:pointer;">✕</button>
+              </div>
               ${playOverlay}
             </div>
             <div class="shot-body">
               <div class="shot-meta">${escapeHtml(s.cameraType)} · ${escapeHtml(s.motionEffect)}${posTag} ${s.motionApplied ? '<span style="color:#4ade80;font-weight:700;">· 🎬 Video AI</span>' : (s.motionError ? `<span style="color:#f87171;font-weight:700;" title="${escapeHtml(s.motionError)}">· ⚠️ Lỗi AI (Ken Burns)</span>` : '<span style="color:#fbbf24;">· Ảnh tĩnh</span>')}</div>
               ${beatHtml}
-              <div class="shot-sub">${escapeHtml(s.subtitleText)}</div>
+              <div class="shot-sub">${subDisplay}</div>
+              <div class="shot-quick-cfg" style="display:flex;align-items:center;gap:6px;margin:6px 0 4px;font-size:11px;color:var(--muted);">
+                <span title="Độ bám khuôn mặt vs lực diễn Wan2.1 (thấp = êm, cao = diễn mạnh)">CFG:</span>
+                <input type="range" class="shot-cfg-slider" data-id="${escapeHtml(s.id)}" min="3.0" max="6.0" step="0.2" value="${cfgVal}" ${disabled} style="flex:1;height:4px;cursor:pointer;" />
+                <span class="shot-cfg-val" style="min-width:28px;text-align:right;font-weight:700;color:#e2e8f0;">${cfgLabel}</span>
+              </div>
               <div class="shot-actions">
                 ${voiceBtn}
+                ${dlClipBtn}
                 <button type="button" class="btn btn-secondary btn-sm btn-edit-shot" data-id="${escapeHtml(s.id)}" ${disabled}>✏️ Sửa</button>
                 <button type="button" class="btn btn-secondary btn-sm btn-reroll-shot" data-id="${escapeHtml(s.id)}" ${disabled}>🔄 Vẽ lại</button>
                 <button type="button" class="btn btn-secondary btn-sm btn-animate-shot" data-id="${escapeHtml(s.id)}" ${disabled}>🎬 Động lại</button>
@@ -338,7 +360,8 @@ function renderActiveProject() {
             existing.remove();
             const img = wrap.querySelector('img');
             if (img) img.style.display = '';
-            btn.textContent = '▶ Xem clip';
+            btn.textContent = '🎬 So sánh Video';
+            btn.style.background = 'rgba(15,23,42,.86)';
             return;
           }
           const img = wrap.querySelector('img');
@@ -352,7 +375,33 @@ function renderActiveProject() {
           v.playsInline = true;
           v.style.cssText = 'width:100%;height:100%;object-fit:cover;display:block;';
           wrap.insertBefore(v, wrap.firstChild);
-          btn.textContent = '⏹ Đóng clip';
+          btn.textContent = '🖼 Về Ảnh gốc';
+          btn.style.background = 'rgba(22,163,74,.9)';
+        });
+      });
+      $$('.shot-cfg-slider').forEach((slider) => {
+        const valEl = slider.parentElement?.querySelector('.shot-cfg-val');
+        slider.addEventListener('input', () => {
+          if (valEl) valEl.textContent = slider.value;
+        });
+        slider.addEventListener('change', async () => {
+          const shotId = slider.dataset.id;
+          const nextCfg = Number(slider.value);
+          try {
+            const updated = await api(`/api/projects/${state.activeProjectId}/shots/${shotId}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ motionGuidance: nextCfg })
+            });
+            state.activeProject = updated;
+            // Cập nhật chữ ký nền để không hủy video đang mở trên thẻ cảnh
+            state.lastShotsSig = JSON.stringify([
+              Boolean(updated.isRunning),
+              (updated.shots || []).map((s) => [s.id, s.imageUrl || '', s.clipUrl || '', s.voiceUrl || '', s.durationSec, s.takeNumber, s.cameraType, s.motionEffect, s.subtitleText, s.narrativeBeat || '', s.visualNoteVi || '', s.motionNoteVi || '', s.speakerPosition || '', s.emotion || '', s.motionGuidance ?? 'auto', s.status, Boolean(s.motionApplied), s.motionError || ''])
+            ]);
+            showToast(`Đã lưu CFG=${nextCfg} cho cảnh! Bấm "🎬 Động lại" để render lại chuyển động.`);
+          } catch (err) {
+            showToast(err.message);
+          }
         });
       });
       $$('.btn-play-voice').forEach((btn) => {
@@ -377,6 +426,24 @@ function renderActiveProject() {
       });
       $$('.btn-upload-clip').forEach((btn) => {
         btn.addEventListener('click', () => uploadShotClip(btn.dataset.id));
+      });
+      $$('.btn-move-shot').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          moveShot(btn.dataset.id, btn.dataset.dir);
+        });
+      });
+      $$('.btn-insert-shot').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          addShotAfter(btn.dataset.id);
+        });
+      });
+      $$('.btn-del-shot').forEach((btn) => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          deleteShot(btn.dataset.id);
+        });
       });
     }
   } else {
@@ -592,6 +659,72 @@ async function animateActiveProject() {
   }
 }
 
+async function addShotAfter(afterShotId = null) {
+  if (!state.activeProjectId) return;
+  const visualNoteVi = prompt('Nhập mô tả bối cảnh / tư thế cảnh mới bằng TIẾNG VIỆT (để trống dùng cảnh phản ứng mặc định):', '');
+  if (visualNoteVi === null) return;
+  const subtitleText = prompt('Nhập lời thoại tiếng Việt cho cảnh này (để trống = cảnh diễn xuất im lặng thuần I2V):', '');
+  if (subtitleText === null) return;
+  try {
+    showToast('Đang thêm cảnh mới & dịch sang tiếng Anh điện ảnh...');
+    const p = await api(`/api/projects/${state.activeProjectId}/shots`, {
+      method: 'POST',
+      body: JSON.stringify({
+        afterShotId: afterShotId || undefined,
+        visualNoteVi: visualNoteVi.trim() || undefined,
+        subtitleText: subtitleText.trim()
+      })
+    });
+    state.activeProject = p;
+    renderActiveProject();
+    showToast('✅ Đã chèn cảnh mới! Bấm ✏️ Sửa nếu muốn tinh chỉnh thêm.');
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function moveShot(shotId, direction) {
+  if (!state.activeProjectId) return;
+  try {
+    const p = await api(`/api/projects/${state.activeProjectId}/shots/${shotId}/move`, {
+      method: 'POST',
+      body: JSON.stringify({ direction })
+    });
+    state.activeProject = p;
+    renderActiveProject();
+    showToast('Đã đổi thứ tự cảnh! Bấm "Ghép lại video" để cập nhật MP4.');
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function deleteShot(shotId) {
+  if (!state.activeProjectId) return;
+  if (!confirm('Xóa cảnh này khỏi kịch bản?')) return;
+  try {
+    const p = await api(`/api/projects/${state.activeProjectId}/shots/${shotId}`, { method: 'DELETE' });
+    state.activeProject = p;
+    renderActiveProject();
+    showToast('Đã xóa cảnh khỏi kịch bản.');
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
+async function cleanupActiveProject() {
+  if (!state.activeProjectId) return;
+  try {
+    const res = await api(`/api/projects/${state.activeProjectId}/cleanup`, { method: 'POST' });
+    if (res.deletedCount > 0) {
+      showToast(`🧹 Đã dọn ${res.deletedCount} file thừa (giải phóng ${res.freedMB} MB) — giữ nguyên phim & ảnh gốc!`);
+    } else {
+      showToast('✨ Thư mục phim đã gọn sạch, không có file thừa!');
+    }
+  } catch (err) {
+    showToast(err.message);
+  }
+}
+
 async function reassembleVideo() {
   if (!state.activeProjectId) return;
   try {
@@ -654,7 +787,10 @@ function openShotModal(shotId) {
   $('#editShotId').value = s.id;
   $('#shotModalTitle').textContent = `Chỉnh sửa Cảnh ${s.orderIndex + 1}`;
   $('#editShotSub').value = s.subtitleText || '';
+  $('#editShotVisualVi').value = s.visualNoteVi || s.narrativeBeat || '';
+  $('#editShotMotionVi').value = s.motionNoteVi || '';
   $('#editShotBeat').value = s.narrativeBeat || '';
+  $('#editShotVisualPrompt').value = s.visualPrompt || '';
   $('#editShotMotionPrompt').value = s.motionPrompt || '';
   $('#editShotPos').value = s.speakerPosition || 'auto';
   $('#editShotEmotion').value = s.emotion || 'calm';
@@ -701,11 +837,16 @@ async function saveShotEdit(e) {
   try {
       const gSlider = $('#editShotGuidance');
       const motionGuidance = gSlider && gSlider.dataset.isAuto === '0' ? Number(gSlider.value) : null;
+      const submitBtn = e.target.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = true;
       const p = await api(`/api/projects/${state.activeProjectId}/shots/${shotId}`, {
       method: 'PATCH',
       body: JSON.stringify({
         subtitleText: $('#editShotSub').value,
+        visualNoteVi: $('#editShotVisualVi').value,
+        motionNoteVi: $('#editShotMotionVi').value,
         narrativeBeat: $('#editShotBeat').value,
+        visualPrompt: $('#editShotVisualPrompt').value,
         motionPrompt: $('#editShotMotionPrompt').value,
         speakerPosition: $('#editShotPos').value,
         emotion: $('#editShotEmotion').value,
@@ -715,11 +856,15 @@ async function saveShotEdit(e) {
         durationSec: Number($('#editShotDur').value)
       })
     });
+    if (submitBtn) submitBtn.disabled = false;
     state.activeProject = p;
     renderActiveProject();
     closeShotModal();
-    showToast('Đã lưu cảnh! Bấm "Ghép lại video" để cập nhật MP4.');
+    const trNote = p.translatedBy ? ' (AI đã tự dịch tiếng Việt → tiếng Anh điện ảnh!)' : '';
+    showToast(`Đã lưu cảnh${trNote} Bấm 🔄 Vẽ lại hoặc 🎬 Động lại để áp dụng.`);
   } catch (err) {
+    const submitBtn = e.target.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = false;
     showToast(err.message);
   }
 }
@@ -732,7 +877,8 @@ function syncSettingsVisibility() {
     el.classList.toggle('hidden', el.dataset.llmGroup !== llm);
   });
   $$('[data-img-group]').forEach((el) => {
-    el.classList.toggle('hidden', el.dataset.imgGroup !== img);
+    const groups = String(el.dataset.imgGroup || '').split(',').map((s) => s.trim());
+    el.classList.toggle('hidden', !groups.includes(img));
   });
 }
 
@@ -790,6 +936,22 @@ async function openSettings() {
     }).catch(() => {});
     $('#sImageProvider').value = s.imageProvider || 'aistudio';
     $('#sAistudioImageModel').value = s.aistudioImageModel || 'gemini-nano-banana-3';
+    $('#sForgeUrl').value = s.forgeUrl || 'http://127.0.0.1:7862';
+    $('#sForgeCheckpoint').value = s.forgeCheckpoint || 'RealVisXL_V5.0_fp16.safetensors';
+    $('#sForgeUseDmd2').checked = s.forgeUseDmd2 !== false;
+    $('#sForgeEnableAdetailer').checked = s.forgeEnableAdetailer !== false;
+    $('#sForgeEnableHandFix').checked = s.forgeEnableHandFix !== false;
+    $('#sForgeEnableIpAdapter').checked = s.forgeEnableIpAdapter !== false;
+    $('#sForgeDualIpAdapter').checked = s.forgeDualIpAdapter !== false;
+    $('#sForgeHiresCloseup').checked = s.forgeHiresCloseup !== false;
+    $('#sForgeSeedLock').checked = s.forgeSeedLock !== false;
+    $('#sForgeAutoStyle').checked = s.forgeAutoStyleFromIdea !== false;
+    $('#sForgeAutoQualityCheck').checked = s.forgeAutoQualityCheck !== false;
+    $('#sForgeShotContinuity').checked = s.forgeShotContinuity === true;
+    const ipW = s.forgeIpAdapterWeight ?? 0.65;
+    $('#sForgeIpWeight').value = ipW;
+    $('#forgeIpWeightVal').textContent = String(ipW);
+    $('#forgeStatus').textContent = 'Chạy D:\\Forge\\Start-Forge-Drama.bat để mở Forge ở cổng 7862 (không đụng cổng 7860).';
     $('#sStylePreset').value = s.stylePreset || 'donghua';
     $('#sImageStyle').value = s.imageStyle || STYLE_PRESET_PROMPTS.donghua;
     $('#sGeminiKey').value = s.geminiApiKey || '';
@@ -838,6 +1000,19 @@ async function saveSettingsForm(e) {
         aistudioModel: $('#sAistudioModel').value.trim(),
         imageProvider: $('#sImageProvider').value,
         aistudioImageModel: $('#sAistudioImageModel').value.trim(),
+        forgeUrl: $('#sForgeUrl').value.trim(),
+        forgeCheckpoint: $('#sForgeCheckpoint').value.trim(),
+        forgeUseDmd2: $('#sForgeUseDmd2').checked,
+        forgeEnableAdetailer: $('#sForgeEnableAdetailer').checked,
+        forgeEnableHandFix: $('#sForgeEnableHandFix').checked,
+        forgeEnableIpAdapter: $('#sForgeEnableIpAdapter').checked,
+        forgeDualIpAdapter: $('#sForgeDualIpAdapter').checked,
+        forgeHiresCloseup: $('#sForgeHiresCloseup').checked,
+        forgeSeedLock: $('#sForgeSeedLock').checked,
+        forgeAutoStyleFromIdea: $('#sForgeAutoStyle').checked,
+        forgeAutoQualityCheck: $('#sForgeAutoQualityCheck').checked,
+        forgeShotContinuity: $('#sForgeShotContinuity').checked,
+        forgeIpAdapterWeight: Number($('#sForgeIpWeight').value),
         stylePreset: $('#sStylePreset').value,
         imageStyle: $('#sImageStyle').value.trim(),
         geminiApiKey: $('#sGeminiKey').value.trim(),
@@ -892,6 +1067,66 @@ async function pingMotion() {
   }
 }
 
+async function pingForge() {
+  const url = $('#sForgeUrl').value.trim();
+  $('#forgeStatus').textContent = 'Đang kiểm tra kết nối SD WebUI Forge...';
+  try {
+    const res = await api(`/api/forge/ping?url=${encodeURIComponent(url)}`);
+    if (res.reachable) {
+      const ad = res.hasAdetailer ? 'ADetailer: ✅' : 'ADetailer: ❌';
+      const ip = res.hasIpAdapterFace ? 'IP-Adapter Face: ✅' : 'IP-Adapter Face: ❌';
+      const up = res.bestUpscaler ? ` · Hires: ${res.bestUpscaler}` : '';
+      const ckpt = res.currentCheckpoint ? ` · Model: ${res.currentCheckpoint}` : '';
+      $('#forgeStatus').textContent = `✅ Forge OK! ${ad} · ${ip}${up}${ckpt}`;
+      const dl = $('#forgeCheckpointList');
+      if (dl && Array.isArray(res.checkpoints) && res.checkpoints.length > 0) {
+        dl.innerHTML = res.checkpoints.map((c) => `<option value="${escapeHtml(c)}"></option>`).join('');
+      }
+    } else {
+      $('#forgeStatus').textContent = `❌ Chưa kết nối được (${res.error || res.status}). Hãy chạy D:\\Forge\\Start-Forge-Drama.bat trước!`;
+    }
+  } catch (err) {
+    $('#forgeStatus').textContent = `❌ ${err.message}`;
+  }
+}
+
+async function testForgeRender() {
+  const btn = $('#testForgeRenderBtn');
+  const wrap = $('#forgeTestPreviewWrap');
+  const img = $('#forgeTestImg');
+  const meta = $('#forgeTestMeta');
+  if (btn) btn.disabled = true;
+  $('#forgeStatus').textContent = '🧪 Forge đang vẽ thử 1 ảnh kiểm tra nét mặt & 5 ngón tay (chờ ~10-25s)...';
+  try {
+    const res = await api('/api/forge/test-render', {
+      method: 'POST',
+      body: JSON.stringify({
+        forgeUrl: $('#sForgeUrl').value.trim(),
+        forgeCheckpoint: $('#sForgeCheckpoint').value.trim(),
+        forgeUseDmd2: $('#sForgeUseDmd2').checked,
+        forgeEnableAdetailer: $('#sForgeEnableAdetailer').checked,
+        forgeEnableHandFix: $('#sForgeEnableHandFix').checked,
+        forgeEnableIpAdapter: $('#sForgeEnableIpAdapter').checked,
+        forgeHiresCloseup: $('#sForgeHiresCloseup').checked,
+        forgeAutoStyleFromIdea: false,
+        stylePreset: $('#sStylePreset').value,
+        imageStyle: $('#sImageStyle').value.trim()
+      })
+    });
+    if (res.ok && res.imageDataUrl) {
+      img.src = res.imageDataUrl;
+      const sec = (res.elapsedMs / 1000).toFixed(1);
+      meta.textContent = `${res.profileLabel} · ${sec}s · ${res.steps} steps / CFG ${res.cfg} · Hires: ${res.upscaler} · Sửa tay 5 ngón: ${res.hasHandFix ? 'Có' : 'Tắt'}`;
+      wrap.classList.remove('hidden');
+      $('#forgeStatus').textContent = `✅ Vẽ thử xong trong ${sec}s! Kiểm tra ảnh mẫu ngay bên dưới.`;
+    }
+  } catch (err) {
+    $('#forgeStatus').textContent = `❌ Vẽ thử lỗi: ${err.message}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
 async function pingComfy() {
   const url = $('#sComfyUrl').value.trim();
   $('#comfyStatus').textContent = 'Đang kiểm tra kết nối...';
@@ -920,8 +1155,10 @@ function init() {
   $('#sequelProjectBtn').addEventListener('click', createSequelEpisode);
   $('#deleteProjectBtn').addEventListener('click', deleteActiveProject);
   $('#animateProjectBtn').addEventListener('click', animateActiveProject);
+  $('#addShotBtn')?.addEventListener('click', () => addShotAfter(null));
   $('#importPackBtn').addEventListener('click', importClipsZip);
   $('#reassembleBtn').addEventListener('click', reassembleVideo);
+  $('#cleanupProjectBtn')?.addEventListener('click', cleanupActiveProject);
 
   $('#openSettingsBtn').addEventListener('click', openSettings);
   $('#closeSettingsBtn').addEventListener('click', closeSettings);
@@ -934,6 +1171,12 @@ function init() {
     if (val) $('#sImageStyle').value = val;
   });
   $('#pingMotionBtn').addEventListener('click', pingMotion);
+  $('#pingForgeBtn')?.addEventListener('click', pingForge);
+  $('#testForgeRenderBtn')?.addEventListener('click', testForgeRender);
+  $('#closeForgeTestBtn')?.addEventListener('click', () => $('#forgeTestPreviewWrap')?.classList.add('hidden'));
+  $('#sForgeIpWeight')?.addEventListener('input', (e) => {
+    $('#forgeIpWeightVal').textContent = e.target.value;
+  });
   $('#pingComfyBtn').addEventListener('click', pingComfy);
   $('#uploadBgmBtn')?.addEventListener('click', () => uploadAudioAsset('bgm', $('#bgmSlot').value));
   $('#uploadSfxBtn')?.addEventListener('click', () => uploadAudioAsset('sfx', $('#sfxSlot').value));
@@ -998,7 +1241,7 @@ function init() {
     const defaults = {
       mode: s.mode || 'api',
       style: s.defaultStyle || 'drama',
-      duration: Number(s.defaultDuration) || 20,
+      duration: s.defaultDuration !== undefined && s.defaultDuration !== null ? Number(s.defaultDuration) : 20,
       dialogueLang: s.defaultDialogueLang || 'vi'
     };
     for (const [group, val] of Object.entries(defaults)) {

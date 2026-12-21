@@ -495,12 +495,12 @@ export function writeSubtitleFiles({ projectDir, shots, xfadeSec = 0, title = ''
 
   shots.forEach((shot, i) => {
     const { start: clipStart, dur } = offsets[i];
-    const leadIn = i === 0 ? 0.08 : Math.max(0.08, xfadeSec * 0.55);
+    const leadIn = shot.motionApplied ? 0.02 : (i === 0 ? 0.08 : Math.max(0.08, xfadeSec * 0.55));
     const start = clipStart + leadIn;
     const end = Math.max(start + 0.3, clipStart + dur - (i < shots.length - 1 ? xfadeSec * 0.4 : 0.08));
 
     const text = String(shot.subtitleText || shot.dialogueText || '').trim();
-    if (!text) return;
+    if (!text || text === '...' || text === '…') return;
 
     const beats = splitSubtitleBeats(text);
     const totalChars = Math.max(1, beats.reduce((acc, b) => acc + b.length, 0));
@@ -561,6 +561,55 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
   return { totalDuration };
 }
 
+function detectAmbientEnvironment(sceneText = '') {
+  const t = String(sceneText || '').toLowerCase();
+  if (/(?:rain|storm|umbrella|wet street|mưa)/i.test(t)) return 'rain';
+  if (/(?:office|boardroom|conference|skyscraper|corporate|desk|văn phòng|công ty|phòng họp)/i.test(t)) return 'office';
+  if (/(?:cafe|coffee|restaurant|banquet|party|hotel|lobby|bar|hall|tiệc|nhà hàng|quán)/i.test(t)) return 'cafe';
+  if (/(?:street|city|road|car|traffic|night|neon|alley|phố|đường|xe)/i.test(t)) return 'city';
+  if (/(?:sun|park|garden|tree|wind|rooftop|outdoor|beach|shrine|palace|mountain|gió|nắng|công viên|sân thượng|cổ trang|tông môn)/i.test(t)) return 'wind';
+  return 'room';
+}
+
+function buildAmbientInputAndFilter(envType, dur, idx) {
+  const realAmb = findAssetFile(SFX_DIR, [`amb_${envType}`, envType, 'amb_room']);
+  if (realAmb) {
+    return {
+      inputArgs: ['-stream_loop', '-1', '-t', String(dur), '-i', realAmb],
+      filter: `[${idx}:a]aresample=48000,aformat=channel_layouts=stereo,afade=t=in:st=0:d=0.6,afade=t=out:st=${Math.max(0.4, dur - 0.8)}:d=0.8,volume=0.10[amb_bed]`
+    };
+  }
+  const fade = `afade=t=in:st=0:d=0.6,afade=t=out:st=${Math.max(0.4, dur - 0.8)}:d=0.8`;
+  if (envType === 'rain') {
+    return {
+      inputArgs: ['-f', 'lavfi', '-t', String(dur), '-i', `anoisesrc=d=${dur}:c=pink:r=48000:a=0.14`],
+      filter: `[${idx}:a]highpass=f=420,lowpass=f=3200,tremolo=f=0.35:d=0.15,${fade},volume=0.22[amb_bed]`
+    };
+  }
+  if (envType === 'city') {
+    return {
+      inputArgs: ['-f', 'lavfi', '-t', String(dur), '-i', `anoisesrc=d=${dur}:c=brown:r=48000:a=0.16`],
+      filter: `[${idx}:a]lowpass=f=380,tremolo=f=0.18:d=0.22,${fade},volume=0.20[amb_bed]`
+    };
+  }
+  if (envType === 'cafe' || envType === 'office') {
+    return {
+      inputArgs: ['-f', 'lavfi', '-t', String(dur), '-i', `anoisesrc=d=${dur}:c=pink:r=48000:a=0.10`],
+      filter: `[${idx}:a]bandpass=f=520:width_type=h:w=620,tremolo=f=0.25:d=0.14,${fade},volume=0.18[amb_bed]`
+    };
+  }
+  if (envType === 'wind') {
+    return {
+      inputArgs: ['-f', 'lavfi', '-t', String(dur), '-i', `anoisesrc=d=${dur}:c=pink:r=48000:a=0.12`],
+      filter: `[${idx}:a]bandpass=f=360:width_type=h:w=420,tremolo=f=0.22:d=0.45,${fade},volume=0.20[amb_bed]`
+    };
+  }
+  return {
+    inputArgs: ['-f', 'lavfi', '-t', String(dur), '-i', `anoisesrc=d=${dur}:c=brown:r=48000:a=0.10`],
+    filter: `[${idx}:a]lowpass=f=220,${fade},volume=0.14[amb_bed]`
+  };
+}
+
 async function generateAudioBed({
   projectDir,
   shots,
@@ -568,7 +617,8 @@ async function generateAudioBed({
   style = 'drama',
   bgmVolume = 0.22,
   sfxEnabled = true,
-  xfadeSec = 0
+  xfadeSec = 0,
+  sceneText = ''
 }) {
   const dur = Math.max(2, Number(totalDuration) || 10);
   const bgmGain = Math.max(0.05, Math.min(1, Number(bgmVolume) || 0.22));
@@ -594,15 +644,22 @@ async function generateAudioBed({
   }
 
   let nextIdx = 1;
+  // Lớp âm thanh môi trường tự động theo bối cảnh (-24dB: mưa, phố đêm, văn phòng/cafe, gió, phòng)
+  const ambEnv = detectAmbientEnvironment(sceneText);
+  const ambSpec = buildAmbientInputAndFilter(ambEnv, dur, nextIdx);
+  inputs.push(...ambSpec.inputArgs);
+  filterParts.push(ambSpec.filter);
+  nextIdx++;
+
   const voiceLabels = [];
   const sfxLabels = [];
 
-  // Voice tracks (TTS nhân vật) — nối nhịp thoại sát để không có khoảng đứng im thừa
+  // Voice tracks (TTS nhân vật) — clip AI đã Lip-Sync khóa 0ms drift (khớp từng khung miệng!), chỉ leadIn cho ảnh tĩnh Ken Burns
   shots.forEach((shot, i) => {
     if (!shot.voicePath) return;
     const fp = path.join(projectDir, shot.voicePath);
     if (!fs.existsSync(fp)) return;
-    const leadIn = i === 0 ? 0.08 : Math.max(0.08, xfadeSec * 0.55);
+    const leadIn = shot.motionApplied ? 0 : (i === 0 ? 0.08 : Math.max(0.08, xfadeSec * 0.55));
     const startMs = Math.max(0, Math.round((offsets[i].start + leadIn) * 1000));
     inputs.push('-i', shot.voicePath);
     filterParts.push(
@@ -661,9 +718,9 @@ async function generateAudioBed({
     filterParts.push(
       '[bgm_raw][vox_sc]sidechaincompress=threshold=0.03:ratio=5:attack=40:release=320:makeup=1[bgm_duck]'
     );
-    finalMixInputs.push('[bgm_duck]', '[vox_out]');
+    finalMixInputs.push('[bgm_duck]', '[amb_bed]', '[vox_out]');
   } else {
-    finalMixInputs.push('[bgm_raw]');
+    finalMixInputs.push('[bgm_raw]', '[amb_bed]');
   }
 
   if (sfxLabels.length > 0) {
@@ -734,6 +791,12 @@ export async function assembleFinalVideo({
   const useXfade = Boolean(xfadeEnabled && validShots.length >= 2);
   const xfadeSec = useXfade ? getXfadeDuration(project.style) : 0;
 
+  const sceneText = [
+    project.sceneSetting || '',
+    project.idea || '',
+    project.logline || '',
+    ...validShots.map((s) => `${s.visualPrompt || ''} ${s.narrativeBeat || ''}`)
+  ].join(' ');
   const { totalDuration } = writeSubtitleFiles({ projectDir, shots: validShots, xfadeSec, title: project.title || '' });
   await generateAudioBed({
     projectDir,
@@ -742,7 +805,8 @@ export async function assembleFinalVideo({
     style: project.style || 'drama',
     bgmVolume,
     sfxEnabled,
-    xfadeSec
+    xfadeSec,
+    sceneText
   });
 
   const fontsRel = getRelativeFontsDir(projectDir);
@@ -770,11 +834,16 @@ export async function assembleFinalVideo({
       inputs.push('-i', s.clipPath);
       const chain = [`[${i}:v]fps=30,setsar=1,format=yuv420p`];
       if (actualDur > 0.2 && actualDur < dur - 0.05) {
-        const stretch = Math.min(1.4, dur / actualDur);
-        if (stretch > 1.01) chain.push(`setpts=${stretch.toFixed(4)}*PTS`);
-        const stretched = actualDur * stretch;
-        if (stretched < dur - 0.02) {
-          chain.push(`tpad=stop_mode=clone:stop_duration=${(dur - stretched + 0.1).toFixed(3)}`);
+        if (s.motionApplied) {
+          // Clip AI đã khớp nhép miệng với giọng nói: TUYỆT ĐỐI không kéo giãn setpts gây lệch miệng, chỉ giữ nhẹ khung cuối!
+          chain.push(`tpad=stop_mode=clone:stop_duration=${(dur - actualDur + 0.1).toFixed(3)}`);
+        } else {
+          const stretch = Math.min(1.4, dur / actualDur);
+          if (stretch > 1.01) chain.push(`setpts=${stretch.toFixed(4)}*PTS`);
+          const stretched = actualDur * stretch;
+          if (stretched < dur - 0.02) {
+            chain.push(`tpad=stop_mode=clone:stop_duration=${(dur - stretched + 0.1).toFixed(3)}`);
+          }
         }
       }
       const cmFilter = buildColorMatchFilter(clipLumas[i], targetLuma);
@@ -838,9 +907,8 @@ export async function assembleFinalVideo({
       '-y',
       '-i', '_merged.mp4',
       '-i', '_audio_bed.m4a',
-      '-filter_complex', '[0:a][1:a]amix=inputs=2:duration=first:normalize=0[aout]',
       '-map', '0:v:0',
-      '-map', '[aout]',
+      '-map', '1:a:0',
       ...vfArgs,
       '-c:v', 'libx264',
       '-preset', 'veryfast',
@@ -848,6 +916,7 @@ export async function assembleFinalVideo({
       '-pix_fmt', 'yuv420p',
       '-c:a', 'aac',
       '-b:a', '160k',
+      '-shortest',
       '-movflags', '+faststart',
       'final.mp4'
     ], projectDir);

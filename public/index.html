@@ -56,13 +56,15 @@
 
           <div class="options-row">
             <div class="opt-group">
-              <label>Thời lượng</label>
+              <label>Thời lượng / Số cảnh</label>
               <div class="chip-row" data-group="duration">
                 <button type="button" class="chip" data-value="15">15s</button>
                 <button type="button" class="chip active" data-value="20">20s</button>
                 <button type="button" class="chip" data-value="30">30s</button>
                 <button type="button" class="chip" data-value="45">45s</button>
                 <button type="button" class="chip" data-value="60">60s</button>
+                <button type="button" class="chip" data-value="90">90s (~18 cảnh)</button>
+                <button type="button" class="chip" data-value="0" title="AI tự bung 10-18 cảnh trọn vẹn theo đoạn tâm ý của bạn, không cắt xén">Tự do (Mở rộng)</button>
               </div>
             </div>
 
@@ -173,10 +175,12 @@
                 <option value="balanced" selected>⚖️ Cân bằng (~50s/cảnh)</option>
                 <option value="high">💎 Nét cao (~65s/cảnh · TikTok)</option>
               </select>
+              <button id="addShotBtn" class="btn btn-secondary btn-sm" type="button" title="Thêm 1 cảnh quay mới vào cuối kịch bản">➕ Thêm cảnh</button>
               <button id="animateProjectBtn" class="btn btn-primary btn-sm" type="button">🎬 Tạo chuyển động (giữ ảnh)</button>
               <a id="exportPackBtn" class="btn btn-secondary btn-sm" href="#">📦 Xuất gói (.zip)</a>
               <button id="importPackBtn" class="btn btn-secondary btn-sm" type="button">📥 Nhập clip (.zip)</button>
               <button id="reassembleBtn" class="btn btn-secondary btn-sm" type="button">🔄 Ghép lại video</button>
+              <button id="cleanupProjectBtn" class="btn btn-secondary btn-sm" type="button" title="Xóa các take cũ và clip tạm dư thừa, giữ nguyên phim final.mp4 &amp; ảnh chốt">🧹 Dọn rác</button>
             </div>
           </div>
           <div id="shotGrid" class="shot-grid"></div>
@@ -270,15 +274,91 @@
         <div class="field-row">
           <label for="sImageProvider">Nguồn tạo ảnh (chế độ API Online)</label>
           <select id="sImageProvider">
+            <option value="aistudio">AI Studio qua Tampermonkey (Nano Banana 3 · miễn phí)</option>
+            <option value="forge">SD WebUI Forge Local (RTX máy bạn · Khóa mặt IP-Adapter + ADetailer)</option>
             <option value="fal">fal.ai (cần key, có video)</option>
-            <option value="aistudio">AI Studio qua Tampermonkey (miễn phí, ảnh + Ken Burns)</option>
           </select>
         </div>
         <div class="field-row" data-img-group="aistudio">
           <label for="sAistudioImageModel">Model ảnh AI Studio</label>
           <input id="sAistudioImageModel" type="text" placeholder="gemini-nano-banana-3" />
         </div>
-        <div class="field-row" data-img-group="aistudio">
+
+        <div class="field-row" data-img-group="forge">
+          <label for="sForgeUrl">SD WebUI Forge URL (chạy <code>D:\Forge\Start-Forge-Drama.bat</code>)</label>
+          <div class="inline-field">
+            <input id="sForgeUrl" type="text" placeholder="http://127.0.0.1:7862" />
+            <button id="pingForgeBtn" class="btn btn-secondary btn-sm" type="button">Kiểm tra</button>
+            <button id="testForgeRenderBtn" class="btn btn-primary btn-sm" type="button">🧪 Vẽ thử 1 ảnh</button>
+          </div>
+          <span id="forgeStatus" class="muted small">Chạy <code>D:\Forge\Start-Forge-Drama.bat</code> để mở Forge ở cổng 7862 (không đụng app viết truyện 7860).</span>
+          <div id="forgeTestPreviewWrap" class="hidden" style="margin-top:8px;padding:8px;border:1px solid rgba(148,163,184,0.25);border-radius:10px;background:rgba(15,23,42,0.55);display:flex;gap:10px;align-items:flex-start;">
+            <img id="forgeTestImg" alt="Ảnh test Forge" style="width:120px;height:190px;object-fit:cover;border-radius:8px;border:1px solid rgba(255,255,255,0.15);" />
+            <div style="flex:1;font-size:12px;line-height:1.45;">
+              <div style="font-weight:700;margin-bottom:4px;">🧪 Kết quả vẽ thử Forge Local</div>
+              <div id="forgeTestMeta" class="muted small"></div>
+              <button id="closeForgeTestBtn" class="btn btn-secondary btn-sm" type="button" style="margin-top:8px;">Ẩn ảnh thử</button>
+            </div>
+          </div>
+        </div>
+        <div class="field-grid" data-img-group="forge">
+          <div class="field-row">
+            <label for="sForgeCheckpoint">Checkpoint SDXL (chọn RealVisXL cho người thật)</label>
+            <input id="sForgeCheckpoint" type="text" list="forgeCheckpointList" placeholder="RealVisXL_V5.0_fp16.safetensors" />
+            <datalist id="forgeCheckpointList">
+              <option value="RealVisXL_V5.0_fp16.safetensors"></option>
+              <option value="WAI-Nsfw-Illustrious-17.safetensors"></option>
+            </datalist>
+          </div>
+          <div class="field-row">
+            <label for="sForgeIpWeight">Độ khóa mặt IP-Adapter: <span id="forgeIpWeightVal">0.65</span></label>
+            <input id="sForgeIpWeight" type="range" min="0.3" max="0.9" step="0.05" value="0.65" />
+          </div>
+        </div>
+        <div class="field-grid" data-img-group="forge">
+          <label class="toggle-row">
+            <input id="sForgeUseDmd2" type="checkbox" checked />
+            <span>⚡ DMD2 nhanh (6 steps · tắt = 22 steps siêu chuẩn)</span>
+          </label>
+          <label class="toggle-row">
+            <input id="sForgeEnableAdetailer" type="checkbox" checked />
+            <span>✨ ADetailer sửa mặt &amp; mắt sắc nét</span>
+          </label>
+          <label class="toggle-row">
+            <input id="sForgeEnableHandFix" type="checkbox" checked />
+            <span>🖐️ ADetailer sửa bàn tay 5 ngón (chống 6 ngón)</span>
+          </label>
+          <label class="toggle-row">
+            <input id="sForgeEnableIpAdapter" type="checkbox" checked />
+            <span>🎭 IP-Adapter Face (khóa mặt nhân vật)</span>
+          </label>
+          <label class="toggle-row">
+            <input id="sForgeDualIpAdapter" type="checkbox" checked />
+            <span>👥 Dual IP-Adapter (khóa 2 mặt trái/phải)</span>
+          </label>
+          <label class="toggle-row">
+            <input id="sForgeHiresCloseup" type="checkbox" checked />
+            <span>🔍 Hires.Fix 1.25× (4x-UltraSharp cảnh cận)</span>
+          </label>
+          <label class="toggle-row">
+            <input id="sForgeSeedLock" type="checkbox" checked />
+            <span>🎲 Khóa Seed đồng nhất bối cảnh toàn phim</span>
+          </label>
+          <label class="toggle-row">
+            <input id="sForgeAutoStyle" type="checkbox" checked />
+            <span>🎨 Tự chọn Model Forge theo ý tưởng</span>
+          </label>
+          <label class="toggle-row">
+            <input id="sForgeAutoQualityCheck" type="checkbox" checked />
+            <span>👁️ Tự kiểm tra mặt/lỗi &amp; vẽ lại trước khi gửi Colab</span>
+          </label>
+          <label class="toggle-row" style="grid-column: 1 / -1;">
+            <input id="sForgeShotContinuity" type="checkbox" />
+            <span>🔗 Nối bối cảnh Img2Img 0.78 (tùy chọn nâng cao — mặc định tắt để chống bóng ma thừa đầu)</span>
+          </label>
+        </div>
+
+        <div class="field-row" data-img-group="aistudio,forge">
           <label for="sStylePreset">Preset phong cách ảnh (đồng nhất các cảnh)</label>
           <select id="sStylePreset">
             <option value="donghua">3D Donghua Tổng Tài (CG sắc nét)</option>
@@ -287,7 +367,7 @@
             <option value="custom">Tự viết bên dưới</option>
           </select>
         </div>
-        <div class="field-row" data-img-group="aistudio">
+        <div class="field-row" data-img-group="aistudio,forge">
           <label for="sImageStyle">Phong cách ảnh nhân vật (thêm vào mọi prompt)</label>
           <textarea id="sImageStyle" rows="3"></textarea>
         </div>
@@ -420,17 +500,32 @@
       <form id="shotForm" class="modal-body">
         <input id="editShotId" type="hidden" />
         <div class="field-row">
-          <label for="editShotSub">Phụ đề &amp; lời thoại tiếng Việt</label>
+          <label for="editShotSub">Phụ đề &amp; lời thoại tiếng Việt (để trống = cảnh im lặng thuần diễn xuất)</label>
           <textarea id="editShotSub" rows="2"></textarea>
         </div>
         <div class="field-row">
-          <label for="editShotBeat">Nhịp truyện &amp; diễn xuất (Show, don't tell)</label>
-          <textarea id="editShotBeat" rows="2" placeholder="Mô tả hành động, ánh mắt, thế cờ quyền lực..."></textarea>
+          <label for="editShotVisualVi">🎨 Sửa bối cảnh, NPC &amp; tư thế bằng TIẾNG VIỆT (AI tự dịch sang Forge khi lưu)</label>
+          <textarea id="editShotVisualVi" rows="2" placeholder="vd: Cận mặt nữ tổng tài đứng bên phải cửa kính văn phòng nhìn sang trái, ngoài kính có xe cộ đèn vàng, phía sau đồng nghiệp xì xào..."></textarea>
         </div>
         <div class="field-row">
-          <label for="editShotMotionPrompt">Diễn xuất Wan2.1 (motionPrompt tiếng Anh — dùng khi bấm 🎬 Động lại)</label>
-          <textarea id="editShotMotionPrompt" rows="2" placeholder="vd: Vy crosses her arms coldly, narrows her eyes, speaks clearly with natural blinking..."></textarea>
+          <label for="editShotMotionVi">🎬 Sửa diễn xuất &amp; biểu cảm chuyển động bằng TIẾNG VIỆT (AI tự dịch sang Wan2.1)</label>
+          <textarea id="editShotMotionVi" rows="2" placeholder="vd: Lúc đầu ánh mắt lạnh nhìn thẳng, sau đó khẽ nhếch môi cười nhạt, quay nhẹ đầu, gió thổi nhẹ lọn tóc..."></textarea>
         </div>
+        <div class="field-row">
+          <label for="editShotBeat">Nhịp truyện &amp; tâm lý (Show, don't tell)</label>
+          <textarea id="editShotBeat" rows="2" placeholder="Mô tả hành động, ánh mắt, thế cờ quyền lực..."></textarea>
+        </div>
+        <details style="margin:2px 0 6px;font-size:12px;">
+          <summary style="cursor:pointer;color:var(--muted);">🔧 Xem / chỉnh nâng cao bản tiếng Anh (tự tạo từ tiếng Việt ở trên)</summary>
+          <div class="field-row" style="margin-top:6px;">
+            <label for="editShotVisualPrompt">visualPrompt (tiếng Anh cho Forge)</label>
+            <textarea id="editShotVisualPrompt" rows="2"></textarea>
+          </div>
+          <div class="field-row">
+            <label for="editShotMotionPrompt">motionPrompt (tiếng Anh cho Wan2.1)</label>
+            <textarea id="editShotMotionPrompt" rows="2"></textarea>
+          </div>
+        </details>
         <div class="field-grid">
           <div class="field-row">
             <label for="editShotPos">Vị trí người nói (khóa Lip-Sync)</label>
@@ -442,7 +537,7 @@
             </select>
           </div>
           <div class="field-row">
-            <label for="editShotEmotion">Cảm xúc giọng &amp; diễn</label>
+            <label for="editShotEmotion">Cảm xúc giọng &amp; biến đổi nét mặt</label>
             <select id="editShotEmotion">
               <option value="calm">Bình tĩnh (calm)</option>
               <option value="cold">Lạnh lùng (cold)</option>
@@ -450,6 +545,10 @@
               <option value="smug">Nhếch mép / Đắc ý (smug)</option>
               <option value="shocked">Sốc / Bàng hoàng (shocked)</option>
               <option value="sad">Buồn / Tổn thương (sad)</option>
+              <option value="cry">Rơi nước mắt (cry)</option>
+              <option value="fear">Sợ hãi / Lo âu (fear)</option>
+              <option value="whisper">Thì thầm / Bí mật (whisper)</option>
+              <option value="happy">Vui vẻ / Ấm áp (happy)</option>
             </select>
           </div>
         </div>
