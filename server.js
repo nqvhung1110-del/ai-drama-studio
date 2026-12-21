@@ -72,9 +72,62 @@ function sendJson(res, status, data) {
   const body = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store'
+    'Cache-Control': 'no-store',
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type'
   });
   res.end(body);
+}
+
+function buildStoryTurnImportIdea({ session = {}, turn = {}, encyclopedia = [] }) {
+  const rawNarrative = String(turn?.narrative || turn?.content || turn?.text || '').trim();
+  const cleanNarrative = rawNarrative.replace(/\*\*([^*]+)\*\*/g, '$1').trim();
+  const firstLine = cleanNarrative.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+  const chapterTitle = /^chương\s+\d+/i.test(firstLine)
+    ? firstLine.slice(0, 60)
+    : (session?.customTitle ? `${session.customTitle} - Lượt ${turn?.chapterNumber || turn?.turnIndex || 1}` : `Chương ${turn?.chapterNumber || 1}`);
+
+  const narrLower = cleanNarrative.toLowerCase();
+  const allEntries = Array.isArray(encyclopedia) ? encyclopedia : [];
+  // Chọn nhân vật chính + các NPC & địa danh có xuất hiện trong chương này
+  const mainChars = allEntries.filter((e) => String(e?.type || '').toUpperCase() === 'MAIN');
+  const mentioned = allEntries.filter((e) => {
+    const nm = String(e?.name || '').trim().toLowerCase();
+    if (!nm || nm.length < 2) return false;
+    return String(e?.type || '').toUpperCase() !== 'MAIN' && narrLower.includes(nm);
+  });
+  const pickedProfiles = [...mainChars, ...mentioned].slice(0, 8);
+  const profileLines = pickedProfiles.map((e) => {
+    const meta = [e.type, e.gender, e.age, e.affiliation].filter(Boolean).join(' · ');
+    const desc = String(e.description || e.status || '').replace(/\s+/g, ' ').trim().slice(0, 220);
+    return `- ${e.name}${meta ? ` (${meta})` : ''}: ${desc}`;
+  });
+
+  const genreRaw = String(session?.genre || '');
+  const style = /(?:võ hiệp|hành động|tu tiên|tiên hiệp|chiến đấu|kiếm hiệp)/i.test(genreRaw)
+    ? 'action'
+    : /(?:kinh dị|kỳ dị|ma quái|linh dị)/i.test(genreRaw)
+      ? 'horror'
+      : /(?:lãng mạn|ngôn tình)/i.test(genreRaw)
+        ? 'romance'
+        : 'drama';
+
+  const excerpt = cleanNarrative.length > 4200 ? `${cleanNarrative.slice(0, 4200)}...` : cleanNarrative;
+  const parts = [
+    `[CHUYỂN THỂ TỪ CHƯƠNG TRUYỆN: ${chapterTitle}]`,
+    session?.genre ? `Thể loại gốc: ${session.genre}` : '',
+    session?.worldSettings ? `Bối cảnh thế giới: ${String(session.worldSettings).slice(0, 450)}` : '',
+    profileLines.length > 0 ? `HỒ SƠ NHÂN VẬT & BỐI CẢNH TỪ WIKI (BẮT BUỘC GIỮ ĐÚNG TÊN, NGOẠI HÌNH & TRANG PHỤC):\n${profileLines.join('\n')}` : '',
+    `QUY TẮC CHUYỂN THỂ: Chuyển thể mạch truyện sau thành kịch bản phim 9:16 điện ảnh (chỉ tập trung hành động, đối thoại, ánh mắt, bối cảnh & NPC sống động). Giữ thoại trong ngoặc 「...」 làm lời thoại nói có Lip-Sync; nội tâm trong 『...』 chuyển thành cảnh cận ánh mắt không thoại (isSilent: true) hoặc diễn bằng hành động.`,
+    `NỘI DUNG CHƯƠNG TRUYỆN:\n${excerpt}`
+  ].filter(Boolean);
+
+  return {
+    title: chapterTitle.length > 45 ? `${chapterTitle.slice(0, 45).trim()}...` : chapterTitle,
+    style,
+    idea: parts.join('\n\n')
+  };
 }
 
 function readBody(req, maxBytes = 2 * 1024 * 1024) {
@@ -232,6 +285,17 @@ const server = http.createServer(async (req, res) => {
     const pathname = urlObj.pathname;
     const method = req.method || 'GET';
 
+    // CORS preflight cho kết nối 1-chạm từ App Viết Truyện (localhost khác cổng)
+    if (method === 'OPTIONS') {
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
+        'Access-Control-Allow-Headers': 'Content-Type'
+      });
+      res.end();
+      return;
+    }
+
     // Bridge với userscript Tampermonkey (AI Studio)
     if (pathname === '/bridge/poll' && method === 'GET') return sendJson(res, 200, pollJob());
     if (pathname === '/bridge/ping' && method === 'GET') {
@@ -323,6 +387,52 @@ const server = http.createServer(async (req, res) => {
       const savedName = `${slot}${ext}`;
       fs.writeFileSync(path.join(targetDir, savedName), rawBuf);
       return sendJson(res, 200, { ok: true, kind, file: savedName });
+    }
+
+    // Import 1 chapter/turn directly from Story Writing App (or uploaded _Save.json)
+    if (pathname === '/api/import-story-turn' && method === 'POST') {
+      const body = await readBody(req, 12 * 1024 * 1024);
+      const turn = body?.turn || {};
+      const narrative = String(turn?.narrative || turn?.content || turn?.text || '').trim();
+      if (!narrative) {
+        return sendJson(res, 400, { error: 'Chương truyện trống, không có nội dung để chuyển thành video.' });
+      }
+      const settings = getSettings();
+      const built = buildStoryTurnImportIdea({
+        session: body?.session || {},
+        turn,
+        encyclopedia: body?.encyclopedia || []
+      });
+      const duration = [0, 15, 20, 30, 45, 60, 90].includes(Number(body?.duration))
+        ? Number(body.duration)
+        : 0; // Mặc định Tự do (Mở rộng 10-18 cảnh) để giữ trọn chi tiết chương truyện!
+      const style = ['drama', 'action', 'horror', 'romance'].includes(body?.style) ? body.style : built.style;
+      const mode = ['mock', 'api', 'comfyui'].includes(body?.mode) ? body.mode : (settings.mode === 'mock' ? 'api' : settings.mode);
+
+      const project = saveProject({
+        id: crypto.randomUUID(),
+        title: built.title,
+        idea: built.idea,
+        style,
+        duration,
+        dialogueLang: body?.dialogueLang === 'en' ? 'en' : 'vi',
+        mode,
+        status: 'queued',
+        error: null,
+        characters: [],
+        shots: [],
+        outputVideo: null,
+        outputSrt: null,
+        actualDuration: 0,
+        progress: { step: 1, label: 'Đang chuyển thể chương truyện thành kịch bản phim...', detail: 'Đọc hồ sơ nhân vật & bối cảnh từ Wiki truyện', percent: 8 }
+      });
+
+      startAutoPilot(project.id);
+      return sendJson(res, 201, {
+        ok: true,
+        project: enrichProject(project),
+        studioUrl: `http://localhost:${PORT}/?project=${encodeURIComponent(project.id)}`
+      });
     }
 
     // Projects CRUD

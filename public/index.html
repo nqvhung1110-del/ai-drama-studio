@@ -104,6 +104,7 @@
               <button type="button" class="link-chip" data-idea="Hai kẻ thù cũ vô tình đối mặt giữa hành lang tối khi đèn vừa tắt">Hành động đêm tối</button>
             </div>
             <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+              <button id="importStoryJsonBtn" class="btn btn-secondary btn-sm" type="button" title="Nhập file *_Save.json từ App Viết Truyện để chọn chương chuyển thành phim">📖 Nhập truyện (_Save.json)</button>
               <label class="toggle-row" style="font-size:12px;cursor:pointer;" title="Dừng lại sau khi AI viết kịch bản chi tiết để bạn duyệt/sửa thoại và vị trí người nói trước khi vẽ ảnh & chạy GPU">
                 <input id="quickReviewScript" type="checkbox" />
                 <span>Duyệt kịch bản trước</span>
@@ -125,7 +126,7 @@
             </div>
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
               <button id="approveScriptBtn" class="btn btn-primary btn-sm hidden" type="button">🎬 Duyệt xong → Vẽ &amp; Dựng phim</button>
-              <button id="resumeProjectBtn" class="btn btn-primary btn-sm hidden" type="button">▶ Tiếp tục tạo (giữ ảnh đã có)</button>
+              <button id="resumeProjectBtn" class="btn btn-primary btn-sm hidden" type="button">▶ Tiếp tục vẽ dở (giữ ảnh đã có)</button>
               <button id="sequelProjectBtn" class="btn btn-secondary btn-sm hidden" type="button">➕ Tập tiếp theo</button>
               <button id="deleteProjectBtn" class="btn btn-danger-outline" type="button">Xóa phim</button>
             </div>
@@ -593,6 +594,20 @@
           <button class="btn btn-primary" type="submit">Lưu cảnh</button>
         </div>
       </form>
+    </div>
+  </div>
+
+  <!-- Story Save JSON Importer Modal -->
+  <div id="storyImportModal" class="modal-backdrop hidden">
+    <div class="modal modal-sm">
+      <div class="modal-head">
+        <h3 id="storyImportTitle">📖 Chọn chương truyện để tạo phim</h3>
+        <button id="closeStoryImportBtn" class="btn-icon" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <p id="storyImportMeta" class="muted small"></p>
+        <div id="storyTurnList" style="display:flex;flex-direction:column;gap:8px;max-height:380px;overflow-y:auto;"></div>
+      </div>
     </div>
   </div>
 

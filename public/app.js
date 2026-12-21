@@ -232,7 +232,8 @@ function renderActiveProject() {
 
   const resumeBtn = $('#resumeProjectBtn');
   if (resumeBtn) {
-    const canResume = p.status === 'error' && !p.isRunning && ((p.characters && p.characters.length > 0) || (p.shots && p.shots.length > 0));
+    // Hiện nút "▶ Tiếp tục vẽ dở" cả khi bị lỗi lẫn khi máy reset/tắt CMD giữa chừng (status=running/queued nhưng !isRunning)
+    const canResume = !p.isRunning && ['error', 'running', 'queued'].includes(p.status) && ((p.characters && p.characters.length > 0) || (p.shots && p.shots.length > 0));
     resumeBtn.classList.toggle('hidden', !canResume);
   }
   const sequelBtn = $('#sequelProjectBtn');
@@ -498,6 +499,80 @@ function updatePreview(p) {
   dlMp4.href = `/api/projects/${p.id}/download/mp4`;
   dlSrt.classList.remove('disabled');
   dlSrt.href = `/api/projects/${p.id}/download/srt`;
+}
+
+function openStoryJsonPicker() {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = '.json,application/json';
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const data = JSON.parse(text);
+      const turns = (Array.isArray(data?.turns) ? data.turns : []).filter(
+        (t) => t && t.role !== 'user' && String(t.narrative || t.content || t.text || '').trim().length > 30
+      );
+      if (turns.length === 0) {
+        showToast('File JSON này không có chương truyện nào (cần file *_Save.json từ App Viết Truyện).');
+        return;
+      }
+      const encyc = Array.isArray(data?.encyclopedia) ? data.encyclopedia : [];
+      const title = data?.session?.customTitle || file.name.replace(/\.json$/i, '');
+      $('#storyImportTitle').textContent = `📖 ${title}`;
+      $('#storyImportMeta').textContent = `Tìm thấy ${turns.length} chương truyện & ${encyc.length} hồ sơ Wiki NPC/bối cảnh. Bấm chọn 1 chương để chuyển thẳng thành phim:`;
+      const listEl = $('#storyTurnList');
+      listEl.innerHTML = turns
+        .map((t, i) => {
+          const raw = String(t.narrative || t.content || t.text || '').replace(/\*\*([^*]+)\*\*/g, '$1').trim();
+          const firstLine = raw.split(/\r?\n/).map((x) => x.trim()).find(Boolean) || `Chương ${t.chapterNumber || i + 1}`;
+          const preview = raw.slice(0, 160).replace(/\s+/g, ' ');
+          return `
+            <div style="padding:10px;border-radius:10px;border:1px solid rgba(148,163,184,0.22);background:rgba(15,23,42,0.65);display:flex;flex-direction:column;gap:6px;">
+              <div style="font-weight:700;font-size:13px;">${escapeHtml(firstLine.slice(0, 75))}</div>
+              <div class="muted small" style="font-size:11.5px;line-height:1.35;">${escapeHtml(preview)}...</div>
+              <div style="display:flex;justify-content:flex-end;">
+                <button type="button" class="btn btn-primary btn-sm btn-pick-turn" data-idx="${i}">🎬 Chuyển chương này thành phim</button>
+              </div>
+            </div>`;
+        })
+        .join('');
+
+      listEl.querySelectorAll('.btn-pick-turn').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const picked = turns[Number(btn.dataset.idx)];
+          btn.disabled = true;
+          btn.textContent = '⏳ Đang chuyển thể...';
+          try {
+            const res = await api('/api/import-story-turn', {
+              method: 'POST',
+              body: JSON.stringify({
+                session: data.session || {},
+                turn: picked,
+                encyclopedia: encyc,
+                duration: 0,
+                mode: state.options.mode === 'mock' ? 'api' : state.options.mode
+              })
+            });
+            $('#storyImportModal').classList.add('hidden');
+            await loadProjects();
+            if (res.project?.id) selectProject(res.project.id);
+            showToast('✅ Đã nhập chương truyện + hồ sơ Wiki NPC thành công!');
+          } catch (err) {
+            btn.disabled = false;
+            btn.textContent = '🎬 Chuyển chương này thành phim';
+            showToast(err.message);
+          }
+        });
+      });
+
+      $('#storyImportModal').classList.remove('hidden');
+    } catch (err) {
+      showToast(`Không đọc được file JSON: ${err.message}`);
+    }
+  };
+  input.click();
 }
 
 async function createProject() {
@@ -1145,6 +1220,8 @@ function init() {
   bindOptionChips();
   syncModePill();
   $('#createBtn').addEventListener('click', createProject);
+  $('#importStoryJsonBtn')?.addEventListener('click', openStoryJsonPicker);
+  $('#closeStoryImportBtn')?.addEventListener('click', () => $('#storyImportModal')?.classList.add('hidden'));
   $('#newProjectBtn').addEventListener('click', () => {
     $('#ideaInput').focus();
     window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -1256,7 +1333,10 @@ function init() {
     }
     syncModePill();
   }).catch(() => {});
-  loadProjects();
+  const urlProj = new URLSearchParams(window.location.search).get('project');
+  loadProjects().then(() => {
+    if (urlProj) selectProject(urlProj);
+  });
 }
 
 init();
