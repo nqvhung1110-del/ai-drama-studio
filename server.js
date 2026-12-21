@@ -456,12 +456,16 @@ const server = http.createServer(async (req, res) => {
       const mode = ['mock', 'api', 'comfyui'].includes(body.mode)
         ? body.mode
         : settings.mode;
+      const visualPreset = ['donghua', 'kdrama', 'anime', 'custom'].includes(String(body.visualPreset || '').toLowerCase())
+        ? String(body.visualPreset).toLowerCase()
+        : (settings.stylePreset || 'donghua');
 
       const project = saveProject({
         id: crypto.randomUUID(),
         title: idea.length > 42 ? `${idea.slice(0, 42).trim()}...` : idea,
         idea,
         style,
+        visualPreset,
         duration,
         dialogueLang,
         mode,

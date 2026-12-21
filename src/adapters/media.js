@@ -173,7 +173,10 @@ async function getForgeCapabilities(baseUrl, { force = false } = {}) {
 
   if (force) {
     try {
-      await fetch(`${baseUrl}/sdapi/v1/refresh-loras`, { method: 'POST', signal: AbortSignal.timeout(3000) });
+      await Promise.all([
+        fetch(`${baseUrl}/sdapi/v1/refresh-loras`, { method: 'POST', signal: AbortSignal.timeout(3000) }).catch(() => {}),
+        fetch(`${baseUrl}/sdapi/v1/refresh-checkpoints`, { method: 'POST', signal: AbortSignal.timeout(4000) }).catch(() => {})
+      ]);
     } catch { /* ignore */ }
   }
 
@@ -447,18 +450,22 @@ function buildForgePayload({
 
   if (tier <= 2 && settings.forgeEnableAdetailer !== false && caps.hasAdetailer) {
     const adSteps = useDmd2 ? 6 : 14;
-    const adCfg = useDmd2 ? 1.2 : (profile.preset === 'anime' ? 5.5 : 4.8);
+    const adCfg = useDmd2 ? 1.2 : (profile.preset === 'donghua' ? 6.0 : profile.preset === 'anime' ? 5.5 : 4.8);
     const faceAdDenoise = HIGH_INTENSITY_EMOTIONS.has(emoKey) ? 0.38 : 0.32;
     const baseFacePrompt = profile.preset === 'anime'
       ? 'detailed anime face, symmetrical expressive eyes, clean linework, natural mouth'
-      : 'authentic real human face, natural skin pores, subtle imperfections, candid 35mm film grain, realistic eyes, unretouched';
+      : profile.preset === 'donghua'
+        ? 'exquisite Chinese 3D donghua CG face, flawless luminous porcelain skin, soft subsurface scattering, breathtakingly beautiful symmetrical jewel-like eyes, refined delicate features, silky fine hair strands'
+        : 'authentic real human face, natural skin pores, subtle imperfections, candid 35mm film grain, realistic eyes, unretouched';
     const adSlots = [
       {
         ad_model: 'face_yolov8n.pt',
         ad_prompt: emoFaceTag ? `${baseFacePrompt}, ${emoFaceTag}` : baseFacePrompt,
         ad_negative_prompt: profile.preset === 'anime'
           ? 'blurry, asymmetrical eyes, cross-eyed, deformed face, double face, bad teeth, low quality'
-          : 'plastic skin, waxy face, airbrushed, smooth skin, 3d render, doll face, glossy, blurry, asymmetrical eyes, cross-eyed, deformed face, bad teeth',
+          : profile.preset === 'donghua'
+            ? 'ugly, rough skin pores, wrinkles, blemishes, gritty real photo, 2d flat anime, blurry, asymmetrical eyes, cross-eyed, deformed face, double face, bad teeth, low quality'
+            : 'plastic skin, waxy face, airbrushed, smooth skin, 3d render, doll face, glossy, blurry, asymmetrical eyes, cross-eyed, deformed face, bad teeth',
         ad_confidence: 0.3,
         ad_dilate_erode: 4,
         ad_mask_blur: 4,
@@ -549,15 +556,17 @@ function buildForgePayload({
   // 768x1216 là bucket chuẩn SDXL (~9:14) trị triệt để lỗi "xếp chồng 2-3 đầu theo chiều dọc" của 768x1344!
   const width = tier === 1 ? 768 : 704;
   const height = tier === 1 ? 1216 : 1152;
-  const qualityCfg = profile.preset === 'anime' ? 6.0 : 4.5;
+  const qualityCfg = Number(profile.cfgScale) || (profile.preset === 'donghua' ? 6.5 : profile.preset === 'anime' ? 6.0 : 4.5);
+  const qualitySteps = Number(profile.steps) || (profile.preset === 'donghua' ? 20 : 18);
+  const qualitySampler = profile.sampler || 'DPM++ 2M';
   const payload = {
     prompt: fullPrompt,
     negative_prompt: negativePrompt,
     width,
     height,
-    steps: useDmd2 ? 6 : 18,
+    steps: useDmd2 ? 6 : qualitySteps,
     cfg_scale: useDmd2 ? 1.2 : qualityCfg,
-    sampler_name: useDmd2 ? 'LCM' : 'DPM++ 2M',
+    sampler_name: useDmd2 ? 'LCM' : qualitySampler,
     scheduler: useDmd2 ? 'Exponential' : 'Karras',
     batch_size: 1,
     n_iter: 1,
@@ -588,9 +597,9 @@ function buildForgePayload({
     payload.hr_cfg = useDmd2 ? 1.2 : qualityCfg;
   }
 
-  const desiredCheckpoint = (settings.forgeAutoStyleFromIdea !== false && profile.checkpoint)
-    ? profile.checkpoint
-    : (settings.forgeCheckpoint || profile.checkpoint);
+  const desiredCheckpoint = profile.preset === 'custom'
+    ? (settings.forgeCheckpoint || profile.checkpoint)
+    : (profile.checkpoint || settings.forgeCheckpoint);
   const targetCkpt = resolveForgeCheckpoint(desiredCheckpoint, caps);
   const overrideSettings = {};
   if (targetCkpt) {
@@ -728,7 +737,9 @@ export async function renderForgeTestImage(overrideSettings = {}) {
   const caps = await getForgeCapabilities(baseUrl, { force: true });
   const testPrompt = profile.preset === 'anime'
     ? 'medium close-up of a sharp-eyed young swordsman holding a coffee cup by a rainy cafe window, expressive face, five natural fingers visible on cup, warm rim light'
-    : 'medium close-up of a charismatic Korean CEO woman in tailored black blazer holding a coffee cup by a rainy luxury office window, natural hands visible, dramatic soft cinema lighting';
+    : profile.preset === 'donghua'
+      ? 'medium close-up of a breathtakingly gorgeous Chinese 3D donghua immortal maiden in flowing white and crimson embroidered silk robes with ornate golden hairpins, standing on a misty palace balcony with glowing lanterns, luminous porcelain skin, expressive jewel-like phoenix eyes, fine silky hair blowing gently'
+      : 'medium close-up of a charismatic Korean CEO woman in tailored black blazer holding a coffee cup by a rainy luxury office window, natural hands visible, dramatic soft cinema lighting';
   const tmpFile = path.join(DATA_DIR, `_forge_test_${Date.now()}.png`);
   try {
     await forgeGenerateImage({
@@ -751,8 +762,8 @@ export async function renderForgeTestImage(overrideSettings = {}) {
       imageDataUrl: `data:image/png;base64,${b64}`,
       elapsedMs: Date.now() - startedAt,
       profileLabel: profile.label,
-      steps: useDmd2 ? 6 : 22,
-      cfg: useDmd2 ? 1.2 : (profile.preset === 'anime' ? 6.0 : 5.0),
+      steps: useDmd2 ? 6 : (Number(profile.steps) || 18),
+      cfg: useDmd2 ? 1.2 : (Number(profile.cfgScale) || 4.5),
       upscaler: caps.bestUpscaler || 'Latent',
       hasHandFix: Boolean(caps.hasAdetailer && overrideSettings.forgeEnableHandFix !== false)
     };

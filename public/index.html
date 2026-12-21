@@ -79,6 +79,15 @@
             </div>
 
             <div class="opt-group">
+              <label>Phong cách vẽ</label>
+              <div class="chip-row" data-group="visualPreset">
+                <button type="button" class="chip active" data-value="donghua" title="Hoạt hình 3D Trung Quốc (Guofeng4.2XL) — mặt siêu đẹp, da sứ ánh ngọc">🌟 3D Trung Quốc</button>
+                <button type="button" class="chip" data-value="kdrama" title="Phim điện ảnh người thật 35mm (RealVisXL)">🎬 Người thật</button>
+                <button type="button" class="chip" data-value="anime" title="Anime 2D Nhật Bản (WAI-Illustrious)">✨ Anime 2D</button>
+              </div>
+            </div>
+
+            <div class="opt-group">
               <label>Thoại gốc</label>
               <div class="chip-row" data-group="dialogueLang">
                 <button type="button" class="chip active" data-value="vi">Tiếng Việt</button>
@@ -304,9 +313,10 @@
         </div>
         <div class="field-grid" data-img-group="forge">
           <div class="field-row">
-            <label for="sForgeCheckpoint">Checkpoint SDXL (chọn RealVisXL cho người thật)</label>
-            <input id="sForgeCheckpoint" type="text" list="forgeCheckpointList" placeholder="RealVisXL_V5.0_fp16.safetensors" />
+            <label for="sForgeCheckpoint">Checkpoint SDXL (Guofeng4.2XL cho 3D TQ · RealVisXL cho người thật)</label>
+            <input id="sForgeCheckpoint" type="text" list="forgeCheckpointList" placeholder="Guofeng4.2XL.safetensors" />
             <datalist id="forgeCheckpointList">
+              <option value="Guofeng4.2XL.safetensors"></option>
               <option value="RealVisXL_V5.0_fp16.safetensors"></option>
               <option value="WAI-Nsfw-Illustrious-17.safetensors"></option>
             </datalist>

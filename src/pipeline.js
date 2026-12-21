@@ -84,6 +84,7 @@ function runProjectPipeline(projectId, { resume = false } = {}) {
       const visualProfile = resolveVisualProfile({
         idea: `${project.idea || ''} ${project.logline || ''}`,
         style: project.style || 'drama',
+        visualPreset: project.visualPreset || project.visualProfilePreset || '',
         settings
       });
       if (project.baseSeed !== baseSeed || project.visualProfileLabel !== visualProfile.label) {
@@ -508,6 +509,7 @@ export function startRerollShot(projectId, shotId) {
       const visualProfile = resolveVisualProfile({
         idea: `${project.idea || ''} ${project.logline || ''}`,
         style: project.style || 'drama',
+        visualPreset: project.visualPreset || project.visualProfilePreset || '',
         settings
       });
       if (project.baseSeed !== baseSeed || project.visualProfileLabel !== visualProfile.label) {

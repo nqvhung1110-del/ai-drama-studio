@@ -398,8 +398,11 @@ def run_i2v(
         'deformed hands, morphing hands, extra fingers, distorted fingers, appearing objects, extra limbs, '
         'low quality, flickering, watermark, text, subtitles'
     )
-    if str(visual_preset or '').lower() == 'anime':
+    vp_lower = str(visual_preset or '').lower()
+    if vp_lower == 'anime':
         neg += ', 3d render, photorealistic, realistic photo, live action, real skin pores'
+    elif vp_lower == 'donghua':
+        neg += ', raw gritty photograph, rough skin pores, wrinkles, documentary live action, 2d flat cartoon'
     t_i2v = time.time()
     bridge_tag = ' · color-bridge' if ref_frame_b64 else ''
     fbc_tag = f' · fbc={fbc_thr}' if fbc_thr is not None else ''

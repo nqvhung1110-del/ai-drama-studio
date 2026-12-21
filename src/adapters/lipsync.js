@@ -179,7 +179,7 @@ export function sanitizeMotionPromptForWan(rawPrompt = '', { isActionShot = fals
 
 const VISUAL_MOTION_STYLES = {
   anime: '2D anime cel animation, smooth sakuga motion, preserve crisp 2D linework and flat cel shading',
-  donghua: '3D donghua CG animation, fluid Unreal Engine 5 motion, preserve stylized 3D shading',
+  donghua: 'high-end Chinese 3D donghua CG animation, Unreal Engine 5 cinematic movie render, preserve luminous porcelain 3D CG face and silky flowing hair',
   kdrama: '' // Wan2.1 tự nhiên nhất ở live-action khi không bị nhồi thêm chữ thừa
 };
 

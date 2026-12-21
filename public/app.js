@@ -2,6 +2,7 @@ const state = {
   options: {
     duration: 20,
     style: 'drama',
+    visualPreset: 'donghua',
     dialogueLang: 'vi',
     mode: 'mock'
   },
@@ -17,7 +18,7 @@ const $ = (sel) => document.querySelector(sel);
 const $$ = (sel) => Array.from(document.querySelectorAll(sel));
 
 const STYLE_PRESET_PROMPTS = {
-  donghua: 'high-end Chinese 3D donghua CG render, Unreal Engine 5 quality, ultra realistic skin texture and fine hair strands, sharp handsome facial features, consistent semi-realistic proportions, luxury cinematic volumetric lighting, shallow depth of field, vertical 9:16 film frame, no cartoon, no Pixar style, no text, no watermark',
+  donghua: 'exquisite Chinese 3D donghua CG render, Guofeng 3D animation movie quality, Unreal Engine 5 cinematic rendering, breathtakingly handsome and gorgeous stylized East Asian character design, flawless luminous porcelain skin with soft subsurface scattering, expressive phoenix-shaped jewel-like eyes, ultra-fine flowing silky hair strands, ethereal cinematic volumetric rim lighting, shallow depth of field',
   kdrama: 'photorealistic cinematic live-action K-drama film still, 35mm lens, natural realistic skin texture, sharp focus, dramatic soft studio lighting, shallow depth of field, vertical 9:16, consistent actor face, no 3D render, no cartoon, no text, no watermark',
   anime: 'high-budget cinematic anime film still, Makoto Shinkai and Ufotable quality, sharp linework, rich dramatic lighting, expressive detailed eyes, consistent character design, vertical 9:16 composition, no chibi, no text, no watermark'
 };
@@ -1318,6 +1319,7 @@ function init() {
     const defaults = {
       mode: s.mode || 'api',
       style: s.defaultStyle || 'drama',
+      visualPreset: ['donghua', 'kdrama', 'anime'].includes(s.stylePreset) ? s.stylePreset : 'donghua',
       duration: s.defaultDuration !== undefined && s.defaultDuration !== null ? Number(s.defaultDuration) : 20,
       dialogueLang: s.defaultDialogueLang || 'vi'
     };
